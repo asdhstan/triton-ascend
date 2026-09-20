@@ -306,6 +306,9 @@ def make_ttir(mod, metadata, opt):
     passes.ttir.add_combine(pm)
     passes.common.add_canonicalizer(pm)
     passes.ttir.add_reorder_broadcast(pm)
+    # Rewrite bitonic-sort CAS chains (reshape→reduce(extent=2)→broadcast)
+    # into register-level split/join + select, eliminating extent-2 reductions.
+    ascend.passes.ttir.add_simplify_short_axis_reduce(pm)
     passes.common.add_cse(pm)
     passes.common.add_licm(pm)
     passes.common.add_symbol_dce(pm)
