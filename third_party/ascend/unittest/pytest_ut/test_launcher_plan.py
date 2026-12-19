@@ -697,6 +697,7 @@ def _grid_contract(sequence):
 
 
 _PROGRAM_GRID_CASES = [
+    ([(1, 2, False), (0, 2, False)], launcher.IAT | launcher.IAT2 | launcher.PAIR_X),
     ([(1, 2, False)], launcher.IAT | launcher.IAT2),
     ([(1, 16, False)], launcher.IAT),
     ([(1, 64, False)], launcher.IAT | launcher.IAT64),
@@ -725,7 +726,7 @@ def test_program_grid_plan_modes(policy, sequence, expected, as_json):
         metadata(program_grid_mapping_applied=True,
                  program_grid_transforms=json.dumps(contract) if as_json else contract,
                  ptsm_cap_authorized=any(t[2] for t in sequence)), policy)
-    assert spec.flags & (launcher.IAT | launcher.IAT2 | launcher.IAT64 | launcher.PTSM
+    assert spec.flags & (launcher.IAT | launcher.IAT2 | launcher.IAT64 | launcher.PAIR_X | launcher.PTSM
                          | launcher.DOT_ROW
                          | launcher.COALESCE_CEIL) == expected
     assert not spec.flags & launcher.AUTO_MAP
@@ -1152,3 +1153,15 @@ def test_native_grid_rejects_invalid_iat2(native_grid_probe, flags):
         capture_output=True, text=True)
     assert result.returncode != 0
     assert "IAT2 requires standalone IAT" in result.stderr
+
+
+@pytest.mark.parametrize("flags", [
+    launcher.PAIR_X, launcher.IAT | launcher.PAIR_X,
+    launcher.IAT | launcher.IAT2 | launcher.PAIR_X | launcher.PURE_SIMT
+])
+def test_native_grid_rejects_invalid_pair_x(native_grid_probe, flags):
+    result = subprocess.run(
+        [str(native_grid_probe), str(flags), "40", "129", "2", "1", "1", "-1"],
+        capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "paired X requires SIMD IAT2" in result.stderr

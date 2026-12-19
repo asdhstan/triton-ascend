@@ -157,6 +157,11 @@ bool isSupportedSequence(ArrayRef<ProgramGridTransform> transforms) {
             !transforms.front().gridStrideAbiVerified) ||
            isPTSM64(transforms.front()) ||
            isDotRowTransform(transforms.front());
+  // A head pair followed by a token pair. Neither axis is persistent.
+  if (transforms.size() == 2 && transforms[0].axis == 1 &&
+      transforms[0].factor == 2 && !transforms[0].persistentCoverage &&
+      !transforms[0].gridStrideAbiVerified && transforms[1].factor == 2)
+    return isDotRowTransform(transforms[1]);
   return transforms.size() == 2 && isIAT16(transforms[0]) &&
          isPTSM4(transforms[1]);
 }

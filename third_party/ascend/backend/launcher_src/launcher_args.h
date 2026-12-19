@@ -189,8 +189,12 @@ struct ArgLayout {
 inline void validateSpec(const TritonNpuLaunchSpecV1 &spec) {
   if (spec.version != 1 || spec.struct_size != sizeof(spec))
     throw std::invalid_argument("unsupported launcher spec ABI");
-  if (spec.flags & ~uint64_t(16383))
+  if (spec.flags & ~uint64_t(32767))
     throw std::invalid_argument("unknown launcher flags");
+  if ((spec.flags & TRITON_NPU_PAIR_X) &&
+      (!(spec.flags & TRITON_NPU_IAT2) ||
+       (spec.flags & TRITON_NPU_PURE_SIMT)))
+    throw std::invalid_argument("paired X requires SIMD IAT2");
   if ((spec.flags & TRITON_NPU_IAT2) &&
       (!(spec.flags & TRITON_NPU_IAT) ||
        (spec.flags & (TRITON_NPU_PTSM | TRITON_NPU_IAT64))))
@@ -275,6 +279,8 @@ inline LaunchGrid prepareGrid(const LaunchSpec &spec, const int32_t *input) {
                                                                : 16;
     result.grid[1] = (int64_t(input[1]) + factor - 1) / factor;
   }
+  if (spec.flags & TRITON_NPU_PAIR_X)
+    result.grid[0] = (int64_t(input[0]) + 1) / 2;
   if (spec.flags & TRITON_NPU_PTSM) {
     const uint32_t factor = (spec.flags & TRITON_NPU_IAT) ? 4 : 64;
     const uint64_t otherPrograms =

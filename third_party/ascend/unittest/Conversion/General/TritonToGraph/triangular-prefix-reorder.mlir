@@ -9,6 +9,42 @@
 // RUN: sed 's/tt.store %117, %108/tt.store %117, %102/g' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=P0
 // RUN: sed 's/arith.cmpi sge, %7, %4/arith.cmpi sge, %7, %3/g' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=P0
 
+// RUN: sed 's/512/256/g;s/4096/2048/g' %s | triton-opt --verify-each -graph-optimize='compile-on-910-95=true' -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=PAIR
+// RUN: sed 's/512/256/g;s/4096/2048/g;s/arith.cmpi slt, %arg9/arith.cmpi sle, %arg9/g' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=HEAD
+// RUN: sed 's/512/256/g;s/4096/2048/g;s/tt.splat %arg6/tt.splat %cst_3/g' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=HEAD
+
+// PAIR: hacc.program_grid_transforms
+// PAIR-SAME: axis = 1 : i64, factor = 2 : i64
+// PAIR-SAME: axis = 0 : i64, factor = 2 : i64
+// PAIR: arith.ori %arg9, %arg8
+// PAIR: arith.constant 14 : i32
+// PAIR: scf.if
+// PAIR-COUNT-8: tt.load
+// PAIR: scf.for
+// PAIR: tt.load {{.*}}tensor<8x256x!tt.ptr<bf16>>
+// PAIR: tt.load {{.*}}tensor<8x256x!tt.ptr<f32>>
+// PAIR-NOT: tt.load
+// PAIR: math.exp2
+// PAIR-COUNT-2: "tt.reduce"
+// PAIR-COUNT-2: tt.store
+// PAIR-NOT: tt.load
+// PAIR: math.exp2
+// PAIR-COUNT-2: "tt.reduce"
+// PAIR-COUNT-2: tt.store
+// PAIR-NOT: tt.load
+// PAIR: math.exp2
+// PAIR-COUNT-2: tt.store
+// PAIR: } else {
+// PAIR: scf.for
+// PAIR: scf.for
+
+// HEAD: hacc.program_grid_transforms
+// HEAD-SAME: axis = 1 : i64, factor = 2 : i64
+// HEAD-NOT: axis = 0 : i64, factor = 2 : i64
+// HEAD: tt.get_num_programs x
+// HEAD-NOT: scf.if
+// HEAD: scf.for
+
 // P0-NOT: hacc.program_grid_transforms
 // P0: tt.get_num_programs x
 // P0: tt.make_range {end = 4
@@ -17,6 +53,7 @@
 // CHECK: hacc.program_grid_transforms
 // CHECK-SAME: axis = 1 : i64, factor = 2 : i64
 // CHECK-SAME: kind = "ceil_div"
+// CHECK-NOT: axis = 0 : i64, factor = 2 : i64
 // CHECK-LABEL: tt.func public @triangular_scores
 // CHECK: %[[X:.*]] = tt.get_program_id x
 // CHECK: %[[GX:.*]] = tt.get_num_programs x

@@ -3,6 +3,7 @@
 #ifndef TRITON_TO_GRAPH_TRIANGULAR_PREFIX_REORDER_H
 #define TRITON_TO_GRAPH_TRIANGULAR_PREFIX_REORDER_H
 
+#include "TriangularPrefixPair.h"
 #include "TritonToGraph/ProgramGridTransform.h"
 #include "bishengir/Dialect/HACC/Utils/Utils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -208,7 +209,8 @@ inline bool canFuseHeads(ArrayRef<LoadOp> loads, ArrayRef<StoreOp> stores,
 // Fold two adjacent head programs into the leading dimension, leaving K and
 // the reduction axis untouched. Verify on a clone before exporting a new ABI.
 inline void fuseHeads(triton::FuncOp fn, MakeRangeOp range, SplatOp base,
-                      arith::CmpIOp valid, int64_t bh, int64_t k) {
+                      arith::CmpIOp valid, int64_t bh, int64_t k,
+                      bool pairRows) {
   ModuleOp module = fn->getParentOfType<ModuleOp>();
   OwningOpRef<ModuleOp> sandbox = ModuleOp::create(fn.getLoc());
   IRMapping mapping;
@@ -272,8 +274,11 @@ inline void fuseHeads(triton::FuncOp fn, MakeRangeOp range, SplatOp base,
   ProgramGridTransformContract contract;
   contract.transforms.push_back(ProgramGridTransform{0, 1, 2, false, false});
   if (failed(setProgramGridTransformContract(*sandbox, contract)) ||
-      failed(mlir::verify(sandbox->getOperation())) ||
-      failed(commitProgramGridFunctionFromSandbox(fn, copy)))
+      failed(mlir::verify(sandbox->getOperation())))
+    return;
+  if (pairRows)
+    tryPairRows(*sandbox, copy);
+  if (failed(commitProgramGridFunctionFromSandbox(fn, copy)))
     return;
   module->setAttr(kProgramGridTransformsAttr,
                   (*sandbox)->getAttr(kProgramGridTransformsAttr));
@@ -445,7 +450,8 @@ inline void tryReorder(triton::FuncOp fn) {
       base.getResult().hasOneUse() && range.getResult().hasOneUse() &&
       lanes.getResult().hasOneUse() &&
       canFuseHeads(loads, stores, sums, loop, batch, row, heads, valid, bh, k))
-    fuseHeads(fn, range, base, valid, bh, k);
+    fuseHeads(fn, range, base, valid, bh, k,
+              k == 256 && canPairRows(fn, loop, row, loads, stores));
 }
 
 } // namespace mlir::triton::cfg::triangular_prefix
