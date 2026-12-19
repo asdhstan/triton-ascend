@@ -3,6 +3,7 @@
 #ifndef TRITON_TO_GRAPH_TRIANGULAR_PREFIX_PAIR_H
 #define TRITON_TO_GRAPH_TRIANGULAR_PREFIX_PAIR_H
 
+#include "TriangularPrefixStore.h"
 #include "TritonToGraph/ProgramGridTransform.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
@@ -211,6 +212,8 @@ inline void tryPairRows(ModuleOp module, triton::FuncOp original) {
     for (Operation &op : llvm::make_early_inc_range(llvm::reverse(*block)))
       if (isOpTriviallyDead(&op))
         op.erase();
+
+  packPrefixStores(loop);
 
   ProgramGridTransformContract contract;
   contract.transforms.push_back(ProgramGridTransform{0, 1, 2, false, false});

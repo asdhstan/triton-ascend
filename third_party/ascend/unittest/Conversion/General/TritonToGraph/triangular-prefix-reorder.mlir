@@ -13,6 +13,17 @@
 // RUN: sed 's/512/256/g;s/4096/2048/g;s/arith.cmpi slt, %arg9/arith.cmpi sle, %arg9/g' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=HEAD
 // RUN: sed 's/512/256/g;s/4096/2048/g;s/tt.splat %arg6/tt.splat %cst_3/g' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=HEAD
 
+// RUN: sed 's/512/256/g;s/4096/2048/g;s/tt.store %112, %113, %24 :/tt.store %112, %113, %24 {tt.store_hint} :/' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=UNPACKED
+
+// UNPACKED: hacc.program_grid_transforms
+// UNPACKED-SAME: axis = 0 : i64, factor = 2 : i64
+// UNPACKED: scf.if
+// UNPACKED: scf.for
+// UNPACKED-NOT: iter_args
+// UNPACKED: tt.store {{.*}}tensor<8x!tt.ptr<bf16>>
+// UNPACKED: tt.store {{.*}}tensor<8x!tt.ptr<f32>>
+// UNPACKED-NOT: tensor.insert_slice
+
 // PAIR: hacc.program_grid_transforms
 // PAIR-SAME: axis = 1 : i64, factor = 2 : i64
 // PAIR-SAME: axis = 0 : i64, factor = 2 : i64
@@ -21,22 +32,37 @@
 // PAIR: scf.if
 // PAIR-COUNT-8: tt.load
 // PAIR: scf.for
+// PAIR-SAME: iter_args
 // PAIR: tt.load {{.*}}tensor<8x256x!tt.ptr<bf16>>
 // PAIR: tt.load {{.*}}tensor<8x256x!tt.ptr<f32>>
 // PAIR-NOT: tt.load
 // PAIR: math.exp2
 // PAIR-COUNT-2: "tt.reduce"
-// PAIR-COUNT-2: tt.store
+// PAIR-NOT: tensor.insert_slice
+// PAIR: tt.store {{.*}}tensor<8x!tt.ptr<bf16>>
+// PAIR: tt.store {{.*}}tensor<8x!tt.ptr<f32>>
 // PAIR-NOT: tt.load
 // PAIR: math.exp2
 // PAIR-COUNT-2: "tt.reduce"
-// PAIR-COUNT-2: tt.store
+// PAIR-NOT: tt.store
+// PAIR-COUNT-2: tensor.insert_slice
+// PAIR-NOT: tensor.insert_slice
+// PAIR: scf.yield
 // PAIR-NOT: tt.load
 // PAIR: math.exp2
-// PAIR-COUNT-2: tt.store
+// PAIR-NOT: tt.store
+// PAIR: tensor.insert_slice
+// PAIR: tt.trans
+// PAIR: tt.store {{.*}}tensor<8x16x!tt.ptr<bf16>>
+// PAIR: tensor.insert_slice
+// PAIR: tt.trans
+// PAIR: tt.store {{.*}}tensor<8x16x!tt.ptr<f32>>
+// PAIR-NOT: tt.store
 // PAIR: } else {
 // PAIR: scf.for
 // PAIR: scf.for
+// PAIR: tt.store {{.*}}tensor<8x!tt.ptr<bf16>>
+// PAIR: tt.store {{.*}}tensor<8x!tt.ptr<f32>>
 
 // HEAD: hacc.program_grid_transforms
 // HEAD-SAME: axis = 1 : i64, factor = 2 : i64
