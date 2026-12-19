@@ -22,6 +22,7 @@
 
 #include "Rules/FoldHistogramParking.h"
 #include "Rules/NarrowUnsignedTensor.h"
+#include "Rules/TriangularPrefixReorder.h"
 #include "TritonToGraph/GraphOptimizationContext.h"
 #include "TritonToGraph/GraphOptimizationRule.h"
 #include "TritonToGraph/Passes.h"
@@ -597,6 +598,16 @@ void GraphOptimizePass::runOnOperation() {
     rowPlans.clear();
     context.invalidate();
   }
+
+  // Apply a bijection only after other grid owners have made their decisions.
+  if (options.compileOn91095 && options.compileMode == "simd_simt_template" &&
+      options.enabledRuleMask == kDefaultGraphOptimizationRuleMask &&
+      hacc::utils::isAscend950(module) &&
+      !module->hasAttr(kProgramGridTransformsAttr) &&
+      !module->hasAttr("hacc.coalesce_factor") &&
+      !module->hasAttr("hacc.block_batching_grid") &&
+      llvm::hasSingleElement(module.getOps<triton::FuncOp>()))
+    triangular_prefix::tryReorder(*module.getOps<triton::FuncOp>().begin());
 }
 
 } // namespace
