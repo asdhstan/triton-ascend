@@ -151,7 +151,8 @@ bool isSupportedSequence(ArrayRef<ProgramGridTransform> transforms) {
            transforms.front().factor <= INT32_MAX;
   if (transforms.size() == 1)
     return isIAT16(transforms.front()) ||
-           (transforms.front().axis == 1 && transforms.front().factor == 64 &&
+           (transforms.front().axis == 1 &&
+            (transforms.front().factor == 2 || transforms.front().factor == 64) &&
             !transforms.front().persistentCoverage &&
             !transforms.front().gridStrideAbiVerified) ||
            isPTSM64(transforms.front()) ||

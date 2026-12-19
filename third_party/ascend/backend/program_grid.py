@@ -56,6 +56,7 @@ _TRANSFORM_KEYS = frozenset((
     "grid_stride_abi_verified",
 ))
 _SUPPORTED_SEQUENCES = frozenset((
+    ((1, 2, False, False), ),
     ((1, 16, False, False), ),
     ((1, 64, False, False), ),
     ((1, 16, False, False), (0, 4, True, True)),

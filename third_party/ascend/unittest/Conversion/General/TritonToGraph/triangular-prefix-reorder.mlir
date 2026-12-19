@@ -5,7 +5,18 @@
 // RUN: sed 's/math.exp2/math.exp/g' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=MISS
 // RUN: sed 's/tt.addptr %arg4,/tt.addptr %arg0,/g' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=MISS
 // RUN: sed 's/arith.remsi %arg9, %c128_i64/arith.remsi %arg9, %c16_i64/g' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=MISS
+// RUN: sed 's/arith.addi %15, %81/arith.addi %15, %26/g' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=P0
+// RUN: sed 's/tt.store %117, %108/tt.store %117, %102/g' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=P0
+// RUN: sed 's/arith.cmpi sge, %7, %4/arith.cmpi sge, %7, %3/g' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=P0
 
+// P0-NOT: hacc.program_grid_transforms
+// P0: tt.get_num_programs x
+// P0: tt.make_range {end = 4
+// P0: tt.load {{.*}}tensor<4x512x!tt.ptr<bf16>>
+
+// CHECK: hacc.program_grid_transforms
+// CHECK-SAME: axis = 1 : i64, factor = 2 : i64
+// CHECK-SAME: kind = "ceil_div"
 // CHECK-LABEL: tt.func public @triangular_scores
 // CHECK: %[[X:.*]] = tt.get_program_id x
 // CHECK: %[[GX:.*]] = tt.get_num_programs x
@@ -19,7 +30,12 @@
 // CHECK-NEXT: arith.extsi %[[PID]] : i32 to i64
 // CHECK-NOT: tt.get_num_programs
 // CHECK: tt.get_program_id y
+// CHECK: tt.make_range {end = 8
+// CHECK: arith.minsi %arg10,
+// CHECK: tt.load {{.*}}tensor<8x512x!tt.ptr<bf16>>
 // CHECK: scf.for
+// CHECK: math.exp2 {{.*}}tensor<8x512xf32>
+// CHECK-COUNT-2: "tt.reduce"{{.*}}axis = 1
 // CHECK: tt.store
 // CHECK: tt.store
 // MISS-LABEL: tt.func public @triangular_scores

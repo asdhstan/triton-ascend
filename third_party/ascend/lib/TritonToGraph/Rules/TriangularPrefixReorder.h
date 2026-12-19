@@ -3,12 +3,15 @@
 #ifndef TRITON_TO_GRAPH_TRIANGULAR_PREFIX_REORDER_H
 #define TRITON_TO_GRAPH_TRIANGULAR_PREFIX_REORDER_H
 
+#include "TritonToGraph/ProgramGridTransform.h"
 #include "bishengir/Dialect/HACC/Utils/Utils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/IR/Verifier.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
@@ -119,6 +122,161 @@ inline bool isSum(ReduceOp op) {
          isa<arith::AddFOp>(b.front()) &&
          binary<arith::AddFOp>(b.back().getOperand(0), b.getArgument(0),
                                b.getArgument(1));
+}
+
+// Recover the exact contiguous [head, channel] tile. Checking just the root
+// pointer would also admit gathered/permuted input rows.
+inline bool contiguousTile(LoadOp load, Value batch, Value row, Value heads,
+                           Value channels, int64_t h, int64_t k) {
+  auto p = load.getPtr().getDefiningOp<AddPtrOp>();
+  if (!p)
+    return false;
+  auto rows = p.getPtr().getDefiningOp<BroadcastOp>();
+  auto cols = p.getOffset().getDefiningOp<BroadcastOp>();
+  if (!rows || !cols || cols.getSrc() != channels)
+    return false;
+  auto slice = rows.getSrc().getDefiningOp<AddPtrOp>();
+  if (!slice)
+    return false;
+  auto base = slice.getPtr().getDefiningOp<SplatOp>();
+  auto stride = slice.getOffset().getDefiningOp<arith::MulIOp>();
+  if (!base || !stride || !splatInt(stride.getRhs(), k))
+    return false;
+  auto expanded = stride.getLhs().getDefiningOp<ExpandDimsOp>();
+  auto root = base.getSrc().getDefiningOp<AddPtrOp>();
+  if (!expanded || expanded.getAxis() != 1 || expanded.getSrc() != heads ||
+      !root || !isa<BlockArgument>(root.getPtr()))
+    return false;
+  auto offset = root.getOffset().getDefiningOp<arith::AddIOp>();
+  return offset && scaled(offset.getLhs(), batch, h * k) &&
+         scaled(offset.getRhs(), row, h * k);
+}
+
+inline bool canFuseHeads(ArrayRef<LoadOp> loads, ArrayRef<StoreOp> stores,
+                         SmallVectorImpl<ReduceOp> &sums, scf::ForOp loop,
+                         Value batch, Value row, Value heads, Value valid,
+                         int64_t bh, int64_t k) {
+  LoadOp first = loads.front();
+  auto mask = first.getMask() ? first.getMask().getDefiningOp<arith::AndIOp>()
+                              : arith::AndIOp();
+  if (!mask)
+    return false;
+  auto hm = mask.getLhs().getDefiningOp<BroadcastOp>();
+  auto km = mask.getRhs().getDefiningOp<BroadcastOp>();
+  if (!hm || !km)
+    return false;
+  auto hcol = hm.getSrc().getDefiningOp<ExpandDimsOp>();
+  auto krow = km.getSrc().getDefiningOp<ExpandDimsOp>();
+  if (!hcol || hcol.getAxis() != 1 || hcol.getSrc() != valid ||
+      !krow || krow.getAxis() != 0)
+    return false;
+  auto check = krow.getSrc().getDefiningOp<arith::CmpIOp>();
+  if (!check || check.getPredicate() != arith::CmpIPredicate::slt ||
+      !splatInt(check.getRhs(), k))
+    return false;
+  auto columns = check.getLhs().getDefiningOp<MakeRangeOp>();
+  if (!columns || columns.getStart() != 0 ||
+      columns.getEnd() != static_cast<unsigned>(k))
+    return false;
+  auto p = first.getPtr().getDefiningOp<AddPtrOp>();
+  if (!p)
+    return false;
+  auto cb = p.getOffset().getDefiningOp<BroadcastOp>();
+  if (!cb)
+    return false;
+  auto channels = cb.getSrc().getDefiningOp<ExpandDimsOp>();
+  if (!channels || channels.getAxis() != 0 || channels.getSrc() != columns)
+    return false;
+  for (auto [i, l] : llvm::enumerate(loads)) {
+    LoadOp load = l;
+    Value token = i < 4 ? row : Value(loop.getInductionVar());
+    if (load.getMask() != mask ||
+        !contiguousTile(load, batch, token, heads, channels, 2 * bh, k))
+      return false;
+  }
+  StoreOp q = stores[0], b = stores[1];
+  auto trunc = q.getValue().getDefiningOp<arith::TruncFOp>();
+  if (!trunc)
+    return false;
+  auto qk = trunc.getIn().getDefiningOp<arith::MulFOp>();
+  auto kk = b.getValue().getDefiningOp<arith::MulFOp>();
+  return qk && kk && qk.getLhs().getDefiningOp() == sums[0].getOperation() &&
+         kk.getLhs().getDefiningOp() == sums[1].getOperation();
+}
+
+
+// Fold two adjacent head programs into the leading dimension, leaving K and
+// the reduction axis untouched. Verify on a clone before exporting a new ABI.
+inline void fuseHeads(triton::FuncOp fn, MakeRangeOp range, SplatOp base,
+                      arith::CmpIOp valid, int64_t bh, int64_t k) {
+  ModuleOp module = fn->getParentOfType<ModuleOp>();
+  OwningOpRef<ModuleOp> sandbox = ModuleOp::create(fn.getLoc());
+  IRMapping mapping;
+  auto copy = cast<triton::FuncOp>(fn->clone(mapping));
+  sandbox->getBody()->push_back(copy);
+  if (failed(addProgramGridHiddenExtentArguments(copy)))
+    return;
+  const int64_t h = 2 * bh;
+  auto headRange = cast<MakeRangeOp>(mapping.lookup(range.getOperation()));
+  auto scan = copy.walk([&](Operation *op) {
+    for (Value v : op->getResults()) {
+      auto ty = dyn_cast<RankedTensorType>(v.getType());
+      if (!ty || ty.getRank() == 0 || ty.getDimSize(0) != bh)
+        continue;
+      if (ty.getEncoding() || ty.getRank() > 2 ||
+          (ty.getRank() == 2 && ty.getDimSize(1) != 1 && ty.getDimSize(1) != k))
+        return WalkResult::interrupt();
+      SmallVector<int64_t> shape(ty.getShape());
+      shape.front() = h;
+      auto wide = RankedTensorType::get(shape, ty.getElementType());
+      if (auto c = dyn_cast<arith::ConstantOp>(op)) {
+        auto dense = dyn_cast<DenseElementsAttr>(c.getValue());
+        if (!dense || !dense.isSplat())
+          return WalkResult::interrupt();
+        auto splat =
+            DenseElementsAttr::get(wide, dense.getSplatValue<Attribute>());
+        c->setAttr("value", splat);
+      } else if (op != headRange.getOperation() &&
+                 !isa<arith::AddIOp, arith::MulIOp, arith::CmpIOp,
+                      arith::ExtSIOp, arith::AndIOp, arith::ExtFOp,
+                      arith::TruncFOp, arith::MulFOp, arith::SubFOp,
+                      arith::SelectOp, math::Exp2Op, SplatOp, BroadcastOp,
+                      AddPtrOp, ExpandDimsOp, LoadOp, ReduceOp>(op)) {
+        return WalkResult::interrupt();
+      }
+      v.setType(wide);
+    }
+    return WalkResult::advance();
+  });
+  if (scan.wasInterrupted())
+    return;
+  OpBuilder builder(headRange);
+  Location loc = range.getLoc();
+  headRange->setAttr("end", builder.getI32IntegerAttr(h));
+  auto stride =
+      cast<arith::MulIOp>(mapping.lookup(base.getSrc().getDefiningOp()));
+  builder.setInsertionPoint(stride);
+  stride->setOperand(1, builder.create<arith::ConstantIntOp>(loc, h, 64));
+  // A partial launch (original Y == 1) must not read/write the second half.
+  auto cmp = cast<arith::CmpIOp>(mapping.lookup(valid.getOperation()));
+  builder.setInsertionPoint(cmp);
+  Value originalY = copy.getArgument(copy.getNumArguments() - 1);
+  Value two = builder.create<arith::ConstantIntOp>(loc, 2, 32);
+  Value groups = builder.create<arith::MinSIOp>(loc, originalY, two);
+  Value limit = builder.create<arith::MulIOp>(
+      loc, groups, builder.create<arith::ConstantIntOp>(loc, bh, 32));
+  limit = builder.create<arith::ExtSIOp>(loc, builder.getI64Type(), limit);
+  Value bounds = builder.create<SplatOp>(loc, cmp.getRhs().getType(), limit);
+  cmp->setOperand(1, bounds);
+
+  ProgramGridTransformContract contract;
+  contract.transforms.push_back(ProgramGridTransform{0, 1, 2, false, false});
+  if (failed(setProgramGridTransformContract(*sandbox, contract)) ||
+      failed(mlir::verify(sandbox->getOperation())) ||
+      failed(commitProgramGridFunctionFromSandbox(fn, copy)))
+    return;
+  module->setAttr(kProgramGridTransformsAttr,
+                  (*sandbox)->getAttr(kProgramGridTransformsAttr));
 }
 
 inline void tryReorder(triton::FuncOp fn) {
@@ -280,6 +438,14 @@ inline void tryReorder(triton::FuncOp fn) {
   Value mapped = builder.create<arith::OrIOp>(loc, window, local);
   Value selected = builder.create<arith::SelectOp>(loc, full, mapped, x);
   x64->setOperand(0, selected);
+
+  // The old program ID and local head lanes must only feed the global
+  // head index. A second consumer could observe the changed Y coordinate.
+  if (y64.getResult().hasOneUse() && base.getSrc().hasOneUse() &&
+      base.getResult().hasOneUse() && range.getResult().hasOneUse() &&
+      lanes.getResult().hasOneUse() &&
+      canFuseHeads(loads, stores, sums, loop, batch, row, heads, valid, bh, k))
+    fuseHeads(fn, range, base, valid, bh, k);
 }
 
 } // namespace mlir::triton::cfg::triangular_prefix

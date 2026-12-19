@@ -68,6 +68,8 @@ enum TritonNpuLaunchFlag {
   // unchanged.
   TRITON_NPU_IAT64 = 1 << 11,
   TRITON_NPU_ATOMIC_REMOVE = 1 << 12,
+  // Standalone IAT for head pairs, with the existing v2 extent ABI.
+  TRITON_NPU_IAT2 = 1 << 13,
 };
 
 typedef struct {

@@ -189,8 +189,12 @@ struct ArgLayout {
 inline void validateSpec(const TritonNpuLaunchSpecV1 &spec) {
   if (spec.version != 1 || spec.struct_size != sizeof(spec))
     throw std::invalid_argument("unsupported launcher spec ABI");
-  if (spec.flags & ~uint64_t(8191))
+  if (spec.flags & ~uint64_t(16383))
     throw std::invalid_argument("unknown launcher flags");
+  if ((spec.flags & TRITON_NPU_IAT2) &&
+      (!(spec.flags & TRITON_NPU_IAT) ||
+       (spec.flags & (TRITON_NPU_PTSM | TRITON_NPU_IAT64))))
+    throw std::invalid_argument("IAT2 requires standalone IAT");
   if ((spec.flags & TRITON_NPU_IAT64) &&
       (!(spec.flags & TRITON_NPU_IAT) || (spec.flags & TRITON_NPU_PTSM)))
     throw std::invalid_argument("IAT64 requires standalone IAT");
@@ -266,7 +270,9 @@ inline LaunchGrid prepareGrid(const LaunchSpec &spec, const int32_t *input) {
         (int64_t(input[spec.batchAxis]) + spec.batchFactor - 1) /
         spec.batchFactor;
   if (spec.flags & TRITON_NPU_IAT) {
-    const uint32_t factor = (spec.flags & TRITON_NPU_IAT64) ? 64 : 16;
+    const uint32_t factor = (spec.flags & TRITON_NPU_IAT2)    ? 2
+                            : (spec.flags & TRITON_NPU_IAT64) ? 64
+                                                               : 16;
     result.grid[1] = (int64_t(input[1]) + factor - 1) / factor;
   }
   if (spec.flags & TRITON_NPU_PTSM) {

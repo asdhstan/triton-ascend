@@ -697,6 +697,7 @@ def _grid_contract(sequence):
 
 
 _PROGRAM_GRID_CASES = [
+    ([(1, 2, False)], launcher.IAT | launcher.IAT2),
     ([(1, 16, False)], launcher.IAT),
     ([(1, 64, False)], launcher.IAT | launcher.IAT64),
     ([(0, 64, True)], launcher.PTSM),
@@ -724,7 +725,8 @@ def test_program_grid_plan_modes(policy, sequence, expected, as_json):
         metadata(program_grid_mapping_applied=True,
                  program_grid_transforms=json.dumps(contract) if as_json else contract,
                  ptsm_cap_authorized=any(t[2] for t in sequence)), policy)
-    assert spec.flags & (launcher.IAT | launcher.IAT64 | launcher.PTSM | launcher.DOT_ROW
+    assert spec.flags & (launcher.IAT | launcher.IAT2 | launcher.IAT64 | launcher.PTSM
+                         | launcher.DOT_ROW
                          | launcher.COALESCE_CEIL) == expected
     assert not spec.flags & launcher.AUTO_MAP
     factor, axis = (sequence[0][1], 0) if expected & launcher.DOT_ROW else (1, -1)
@@ -1138,3 +1140,15 @@ def test_native_grid_rejects_invalid_iat64(native_grid_probe, flags):
         [str(native_grid_probe), str(flags), "40", "1", "65", "1", "1", "-1"], capture_output=True, text=True)
     assert result.returncode != 0
     assert "IAT64 requires standalone IAT" in result.stderr
+
+
+@pytest.mark.parametrize("flags", [
+    launcher.IAT2, launcher.IAT2 | launcher.IAT | launcher.PTSM,
+    launcher.IAT2 | launcher.IAT | launcher.IAT64
+])
+def test_native_grid_rejects_invalid_iat2(native_grid_probe, flags):
+    result = subprocess.run(
+        [str(native_grid_probe), str(flags), "40", "1", "3", "1", "1", "-1"],
+        capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "IAT2 requires standalone IAT" in result.stderr
