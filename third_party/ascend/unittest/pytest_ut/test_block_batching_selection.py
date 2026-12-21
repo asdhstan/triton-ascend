@@ -296,32 +296,81 @@ for _ in range(20):
             self.assertEqual(result["factor"], 4)
             self.assertEqual(result["ranked_candidates"], ["a0_f4", "unmerged"])
 
-    def test_selection_worker_passes_target_to_ranking(self):
+    def test_only_marked_full_lane_inner_reductions_get_vector_cost(self):
+        def cost(lanes, axis, marked):
+            shape = f"{lanes}x8x8"
+            result = f"{lanes}x8" if axis else "8x8"
+            attrs = "attributes {ta.batch_tiles = 4 : i32}" if marked else ""
+            text = f'''module {attrs} {{
+              tt.func public @kernel(%x: tensor<{shape}xf32>, %out: tensor<{result}x!tt.ptr<f32>>) {{
+                %v = "tt.reduce"(%x) ({{
+                ^bb0(%a: f32, %b: f32):
+                  %c = arith.addf %a, %b : f32
+                  tt.reduce.return %c : f32
+                }}) {{axis = {axis} : i32}} : (tensor<{shape}xf32>) -> tensor<{result}xf32>
+                tt.store %out, %v : tensor<{result}x!tt.ptr<f32>>
+                tt.return
+              }}
+            }}'''
+            return self.score(text, factor=lanes, axis=0)["vector_work"]
+
+        for axis in (1, 2):
+            self.assertLess(cost(64, axis, True), cost(64, axis, False))
+        for lanes, axis in ((64, 0), (32, 1)):
+            self.assertEqual(cost(lanes, axis, True), cost(lanes, axis, False))
+
+    def _select_vv(self, arch, grid, axis=-1, refusal=None):
         from triton.backends.ascend import block_auto, block_batching_report, block_batching_worker, compiler
 
+        attempted = []
+
         def make_ttir(module, metadata, options):
+            attempted.append(options.block_batching_factor)
+            if refusal and options.block_batching_factor in (2, 4):
+                return block_batching_worker.BatchDecline(refusal, "ttir")
             metadata["block_batching"] = {"selected_axis": -1 if options.block_batching_factor == 1 else 0}
 
         def score(module, request):
             factor = json.loads(request)["factor"]
             return json.dumps(
                 dict(factor=factor, axis=-1 if factor == 1 else 0, status="TTIR_COST_ESTIMATED",
-                     score={1: 100, 2: 75, 4: 60}[factor], cores=48, blocks=256 // factor))
+                     score={1: 100, 2: 75, 4: 60, 64: 10}[factor], cores=48, blocks=grid[0] // factor))
 
+        with ExitStack() as stack:
+            backend = Mock()
+            backend.parse_options.side_effect = lambda opts: SimpleNamespace(
+                block_compile_context=(arch, None, (False, 24, 48), None), **opts)
+            stack.enter_context(patch.object(block_batching_report, "_has_dot", return_value=False))
+            stack.enter_context(patch.object(compiler, "make_ttir", side_effect=make_ttir))
+            stack.enter_context(patch.object(block_batching_worker, "_variant_key", return_value="variant"))
+            stack.enter_context(patch.object(block_batching_worker, "_candidate_cache"))
+            stack.enter_context(patch.object(block_batching_worker, "_cached_decline", return_value=None))
+            stack.enter_context(patch.object(block_batching_worker, "_pack_ttir", return_value={}))
+            stack.enter_context(patch.object(ascend, "score_block_ttir", side_effect=score))
+            result = block_auto._select_ttir(backend, Mock(), dict(block_batching_axis=axis), {}, dict(grid=grid), [],
+                                             Path("unused"))
+        return result["selection"]["factor"], attempted
+
+    def test_selection_worker_passes_target_to_ranking(self):
         for arch, expected in (("Ascend910_9382", 1), ("Ascend910_9391", 1), ("Ascend910B2", 4), ("Ascend950", 4)):
-            with self.subTest(arch=arch), ExitStack() as stack:
-                backend = Mock()
-                backend.parse_options.side_effect = lambda opts: SimpleNamespace(
-                    block_compile_context=(arch, None, (False, 24, 48), None), **opts)
-                stack.enter_context(patch.object(block_batching_report, "_has_dot", return_value=False))
-                stack.enter_context(patch.object(compiler, "make_ttir", side_effect=make_ttir))
-                stack.enter_context(patch.object(block_batching_worker, "_variant_key", return_value="variant"))
-                stack.enter_context(patch.object(block_batching_worker, "_candidate_cache"))
-                stack.enter_context(patch.object(block_batching_worker, "_cached_decline", return_value=None))
-                stack.enter_context(patch.object(block_batching_worker, "_pack_ttir", return_value={}))
-                stack.enter_context(patch.object(ascend, "score_block_ttir", side_effect=score))
-                result = block_auto._select_ttir(backend, Mock(), {}, {}, dict(grid=[256, 1, 1]), [], Path("unused"))
-                self.assertEqual(result["selection"]["factor"], expected)
+            with self.subTest(arch=arch):
+                self.assertEqual(self._select_vv(arch, [256, 1, 1])[0], expected)
+
+    def test_full_tile_probe_requires_eligible_grid_and_multiblock_decline(self):
+        decline = "MULTI_BLOCK_ENTRY_BODY"
+        full = [64 * 48, 1, 1]
+        self.assertEqual(self._select_vv("Ascend950", full, refusal=decline), (64, [1, 2, 4, 64]))
+        self.assertEqual(self._select_vv("Ascend950", full), (4, [1, 2, 4]))
+        for arch, grid, axis, reason in [
+            ("Ascend950", [64 * 47, 1, 1], -1, decline),
+            ("Ascend950", [64 * 48 + 1, 1, 1], -1, decline),
+            ("Ascend950", [64 * 48, 2, 1], -1, decline),
+            ("Ascend950", full, 0, decline),
+            ("Ascend910B2", full, -1, decline),
+            ("Ascend950", full, -1, "UNSUPPORTED_BATCH_OP"),
+        ]:
+            with self.subTest(arch=arch, grid=grid, axis=axis, reason=reason):
+                self.assertEqual(self._select_vv(arch, grid, axis, reason), (1, [1, 2, 4]))
 
     def test_missing_baseline_cost_forces_f1(self):
         request = dict(

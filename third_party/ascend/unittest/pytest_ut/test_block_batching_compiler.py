@@ -8,6 +8,7 @@ import pytest
 from copy import deepcopy
 from triton._C.libtriton import ascend, ir
 from triton.backends.ascend.block_batching_report import vv_computation_refusal
+from block_batching_test_utils import guard_module
 from block_batching_test_utils import parse, pointwise, tiled_scan_ir, reduction_ir, report_module as reports, assign_npu  # noqa: F401 - pytest fixtures
 from types import SimpleNamespace
 from triton.backends.ascend import block_batching_report as lowering_reports
@@ -297,6 +298,85 @@ def tile_reduction_ir(form):
         body += reduce('last', value, '4', 0, 'f32')
         body += '    %out = tt.splat %last : f32 -> tensor<4x4xf32>\n'
     return source[:begin] + body + source[end:]
+
+
+def _guarded_tile(width=8, reductions=6):
+    path = Path(__file__).parents[1] / 'Conversion/General/BlockBatching/vv-lanes.mlir'
+    text = path.read_text().split('//--- tile.mlir\n')[1].split('//---')[0]
+    if reductions < 6:
+        store = text[text.index('    tt.store'):]
+        text = text[:text.index(f'    %r{reductions} =')] + store.replace('%v6', f'%v{reductions}')
+    return (text.replace('8x', f'{width}x').replace('end = 8 ', f'end = {width} ').replace(
+        'dense<8>', f'dense<{width}>').replace('constant 64 :', f'constant {width * width} :'))
+
+
+@pytest.mark.parametrize('width, reductions', [(2, 4), (8, 6), (16, 4)])
+def test_full_tile_grid_and_alias_guard(tmp_path, width, reductions):
+    module, report = rewrite(tmp_path, _guarded_tile(width, reductions), factor=64, axis=-1)
+    assert report['compile_status'] == 'REWRITTEN', report
+    assert module.verify() and report['selected_axis'] == 0
+    spec = json.loads(report['guard_json'])
+    assert spec['full_grid_x'] == 3584
+    guard = guard_module.RuntimeGuard(spec, 64)
+    # Adjacent allocations are legal. Moving the output back by one float is not.
+    end = 4096 + 3584 * width * width * 4
+    args, grid = [4096, end], (3584, 1, 1)
+    assert guard(args, grid) == (True, 'PROVEN_AT_RUNTIME')
+    assert guard([4096, end - 4], grid) == (False, 'WRITE_ALIAS')
+    for changed in [(3583, 1, 1), (3585, 1, 1), (3584, 2, 1), (3584, 1, 2)]:
+        assert guard(args, changed) == (False, 'GRID_MISMATCH')
+    assert guard(args, (0, 1, 1)) == (False, 'EMPTY_GRID')
+    assert guard(args, grid) == (True, 'PROVEN_AT_RUNTIME')
+
+
+@pytest.mark.parametrize('stride', [0, 63])
+def test_full_tile_guard_rejects_overlapping_program_writes(tmp_path, stride):
+    # Disjoint buffers alone do not prove that the 8x8 output tiles are disjoint.
+    text = _guarded_tile().replace('constant 64 :', f'constant {stride} :')
+    _, report = rewrite(tmp_path, text, factor=64, axis=-1)
+    assert report['compile_status'] == 'REWRITTEN', report
+    guard = guard_module.RuntimeGuard(json.loads(report['guard_json']), 64)
+    assert guard([4096, 1 << 20], (3584, 1, 1)) == (False, 'OVERLAPPING_BLOCK_WRITES')
+
+
+def _full_tile_refusals():
+    text = _guarded_tile()
+    head, chain = text.split('    %r0 =')
+    one_axis = chain.replace('axis = 0', 'axis = 1').replace('1x8xf32', '8x1xf32')
+    exit_store = text.replace('^exit:', '^exit:\n    tt.store %y, %zero : !tt.ptr<f32>')
+    yield pytest.param(text.replace('3584', '3583'), id='partial-group')
+    yield pytest.param(text.replace('[3584, 1, 1]', '[3584, 2, 1]'), id='grid-y')
+    yield pytest.param(text.replace('constant 3584', 'constant 3583'), id='wrong-bound')
+    yield pytest.param(text.replace('get_program_id x', 'get_program_id y'), id='wrong-pid')
+    yield pytest.param(text.replace('cmpi sge', 'cmpi sgt'), id='wrong-predicate')
+    yield pytest.param(exit_store.replace('%n =', '%zero = arith.constant 0.0 : f32\n    %n ='), id='nonempty-exit')
+    yield pytest.param(head + '    %r0 =' + one_axis, id='single-axis')
+    yield pytest.param(_guarded_tile(reductions=3), id='three-reductions')
+    yield pytest.param(_guarded_tile(width=1), id='singleton')
+    yield pytest.param(_guarded_tile(width=32), id='oversized')
+    yield pytest.param(text.replace('f32', 'f16'), id='fp16')
+
+
+def _assert_tile_refused(tmp_path, source, factor=64, axis=-1, reason='MULTI_BLOCK_ENTRY_BODY'):
+    module = parse(tmp_path, source)
+    assert module.verify()
+    before = str(module)
+    report = ascend.passes.ttir.rewrite_block_batching(module, factor, axis)
+    assert report['compile_status'] == 'REJECTED' and report['reason'] == reason
+    assert module.verify() and str(module) == before
+
+
+@pytest.mark.parametrize('source', list(_full_tile_refusals()))
+def test_full_tile_rejection_preserves_ir(tmp_path, source):
+    _assert_tile_refused(tmp_path, source)
+
+
+def test_full_tile_requires_unmapped_automatic_axis_and_full_factor(tmp_path):
+    text = _guarded_tile()
+    _assert_tile_refused(tmp_path, text, axis=0)
+    _assert_tile_refused(tmp_path, text, factor=32)
+    marked = text.replace('attributes {', 'attributes {ta.batch_tiles = 56 : i32, ')
+    _assert_tile_refused(tmp_path, marked, reason='ALREADY_MAPPED')
 
 
 @pytest.mark.parametrize('form', ['direct', 'elementwise', 'singleton', 'transpose', 'loop', 'branch'])
