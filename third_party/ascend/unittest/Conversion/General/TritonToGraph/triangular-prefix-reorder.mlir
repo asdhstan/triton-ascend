@@ -15,6 +15,57 @@
 
 // RUN: sed 's/512/256/g;s/4096/2048/g;s/tt.store %112, %113, %24 :/tt.store %112, %113, %24 {tt.store_hint} :/' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=UNPACKED
 
+// H=16, K=256. Double the head count and adjust both output strides.
+// RUN: sed '/^\/\//d;s/512/256/g;s/1024/2048/g;s/4x/8x/g;s/dense<8>/dense<16>/g;s/end = 4 :/end = 8 :/g;s/constant 4 : i64/constant 8 : i64/g' %s \
+// RUN:   | sed 's/constant 128 : i64/constant 128 : i64\n    %c256_i64 = arith.constant 256 : i64/g;s/\(%17 = arith.muli %6, \|%75 = arith.muli %7, \)%c128_i64/\1%c256_i64/g' > %t.mlir
+// RUN: triton-opt %t.mlir --verify-each -graph-optimize='compile-on-910-95=true' \
+// RUN:   --triton-to-unstructure='compile-on-910-95=true compile-mode=simd_simt_template' \
+// RUN:   --triton-to-hivm --triton-to-hfusion --triton-to-llvm --triton-to-structured='compile-on-910-95=true' \
+// RUN:   --mark-redundant-reduce-index --triton-to-linalg='named-ops=true compile-on-910-95=true enable-select-analysis=true compile-mode=simd_simt_template' \
+// RUN:   | FileCheck %s --check-prefix=JOINT
+// RUN: sed 's/tt.store %112, %113, %24 :/tt.store %112, %113, %24 {tt.store_hint} :/' %t.mlir \
+// RUN:   | triton-opt --verify-each -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=NOJOINT
+
+// JOINT: scf.for %[[IV:.*]] = %[[START:.*]] to {{.*}} iter_args
+// JOINT: %[[OFFSET:.*]] = arith.subi %[[IV]], %[[START]] : i64
+// JOINT: %[[J:.*]] = arith.subi %[[ROW:.*]], %[[OFFSET]] : i64
+// JOINT-NOT: memref.copy
+// JOINT: %[[P:.*]] = arith.cmpi slt, %[[J]], %[[ROW]]
+// JOINT: %[[W:.*]]:2 = scf.if %[[P]] -> (tensor<16x256xf32>, tensor<16x256xf32>)
+// JOINT-COUNT-2: memref.copy
+// JOINT: %[[K:.*]] = arith.extf {{.*}} : tensor<16x256xbf16> to tensor<16x256xf32>
+// JOINT: arith.subf %[[G:.*]], %[[GJ:.*]] :
+// JOINT: math.exp2
+// JOINT: arith.mulf %[[K]],
+// JOINT: arith.subf {{.*}}, %[[GJ]] :
+// JOINT: math.exp2
+// JOINT: arith.mulf %[[K]],
+// JOINT: scf.yield
+// JOINT: } else {
+// JOINT-NOT: memref.copy
+// JOINT: arith.subf %[[G]], %[[G]] :
+// JOINT: math.exp2
+// JOINT: arith.subf {{.*}}, %[[G]] :
+// JOINT: math.exp2
+// JOINT: scf.yield
+// JOINT: arith.bitcast %[[W]]#0
+// JOINT: %[[A:.*]] = arith.bitcast
+// JOINT: arith.bitcast %[[W]]#1
+// JOINT: %[[B:.*]] = arith.bitcast
+// JOINT-COUNT-2: arith.mulf {{.*}}, %[[A]] : tensor<16x256xf32>
+// JOINT-COUNT-2: arith.mulf {{.*}}, %[[B]] : tensor<16x256xf32>
+// JOINT-COUNT-2: tensor.insert_slice
+// JOINT: scf.yield
+// JOINT-NOT: scf.if {{.*}} -> (tensor<16x256xf32>, tensor<16x256xf32>)
+
+// NOJOINT: scf.if
+// NOJOINT: scf.for
+// NOJOINT-NOT: scf.if
+// NOJOINT: math.exp2 {{.*}}tensor<16x256xf32>
+// NOJOINT-NOT: math.exp2
+// NOJOINT: tt.store
+// NOJOINT: math.exp2 {{.*}}tensor<16x256xf32>
+
 // UNPACKED: hacc.program_grid_transforms
 // UNPACKED-SAME: axis = 0 : i64, factor = 2 : i64
 // UNPACKED: scf.if
@@ -36,6 +87,7 @@
 // PAIR: tt.load {{.*}}tensor<8x256x!tt.ptr<bf16>>
 // PAIR: tt.load {{.*}}tensor<8x256x!tt.ptr<f32>>
 // PAIR-NOT: tt.load
+// PAIR-NOT: scf.if
 // PAIR: math.exp2
 // PAIR-COUNT-2: "tt.reduce"
 // PAIR-NOT: tensor.insert_slice

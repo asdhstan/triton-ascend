@@ -213,7 +213,7 @@ inline void tryPairRows(ModuleOp module, triton::FuncOp original) {
       if (isOpTriviallyDead(&op))
         op.erase();
 
-  packPrefixStores(loop);
+  packPrefixStores(loop, row, loads[1].getResult());
 
   ProgramGridTransformContract contract;
   contract.transforms.push_back(ProgramGridTransform{0, 1, 2, false, false});
