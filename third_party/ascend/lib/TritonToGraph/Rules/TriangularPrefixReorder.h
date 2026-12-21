@@ -218,17 +218,17 @@ struct PrefixRows {
   arith::RemSIOp row;
   scf::ForOp loop;
   ArrayRef<LoadOp> loads;
+  arith::SelectOp weight;
 };
 
 // Only reached after the full contiguous head-tile and prefix proofs.
 // The two history loads must be interchangeable with their current-row
 // counterparts on the diagonal. Reject extra control flow or PID users.
 inline bool canPairRows(triton::FuncOp fn, PrefixRows rows,
-                        SmallVectorImpl<StoreOp> &stores,
-                        arith::SelectOp weight) {
+                        SmallVectorImpl<StoreOp> &stores) {
   auto &entry = fn.getRegion().front();
   auto branch = dyn_cast<cf::CondBranchOp>(entry.getTerminator());
-  auto [id, sequence, batch, mod, loop, loads] = rows;
+  auto [id, sequence, batch, mod, loop, loads, weight] = rows;
   Value row = mod;
   if (!id.getResult().hasNUses(2) || sequence->getBlock() != &entry ||
       batch->getBlock() != &entry ||
@@ -280,80 +280,64 @@ inline bool canPairRows(triton::FuncOp fn, PrefixRows rows,
          lt.getLhs() == loop.getInductionVar() && lt.getRhs() == row;
 }
 
-// Only called for a packed, full pair after the contiguous prefix proof.
-// Evaluate both weights in the same region so the two queries can share a
-// single vector load of Gj and a single BF16 conversion of Kj. On j == row,
-// the resident current-row K/G have the same address and padding (canPairRows).
-// Keep exp2(g - g) and both reductions intact, including the diagonal mask.
-inline void groupPrefixWeights(scf::ForOp loop, Value row, Value rowK) {
-  SmallVector<math::Exp2Op> exps(loop.getBody()->getOps<math::Exp2Op>());
-  if (exps.size() != 2)
-    return;
-  auto tile = dyn_cast<RankedTensorType>(exps.front().getType());
-  if (!tile || tile.getEncoding() || !tile.getElementType().isF32() ||
+// The matcher proved both rows use Kj * exp2(Gi - Gj). The odd row is
+// an exact clone, so carry the two masks through the IR mappings instead
+// of discovering the expression again in the packed loop.
+inline void groupPrefixWeights(scf::ForOp loop, Value row, Value rowK,
+                               arith::SelectOp even, arith::SelectOp odd) {
+  auto tile = cast<RankedTensorType>(even.getType());
+  if (tile.getEncoding() || !tile.getElementType().isF32() ||
       tile.getShape() != ArrayRef<int64_t>{16, 256})
     return;
-
-  SmallVector<arith::SubFOp> diffs;
   SmallVector<arith::MulFOp> weights;
+  SmallVector<math::Exp2Op> exps;
+  SmallVector<arith::SubFOp> diffs;
   Value kj, gj;
-  for (auto exp : exps) {
+  for (auto mask : {even, odd}) {
+    auto mul = mask.getTrueValue().getDefiningOp<arith::MulFOp>();
+    auto key = mul.getLhs().getDefiningOp<arith::ExtFOp>();
+    auto exp = mul.getRhs().getDefiningOp<math::Exp2Op>();
     auto diff = exp.getOperand().getDefiningOp<arith::SubFOp>();
-    if (!diff || !diff->hasOneUse() || !exp->hasOneUse() ||
+    if (!mask.getResult().hasNUses(2) || !mul->hasOneUse() ||
+        !key->hasOneUse() || !exp->hasOneUse() || !diff->hasOneUse() ||
         !loop.isDefinedOutsideOfLoop(diff.getLhs()) ||
-        !diff.getRhs().getDefiningOp<LoadOp>())
+        (kj && (kj != key.getIn() || gj != diff.getRhs())))
       return;
-    auto mul = dyn_cast<arith::MulFOp>(*exp->getUsers().begin());
-    if (!mul || !mul->hasOneUse() || mul.getRhs() != exp ||
-        mul.getType() != tile)
-      return;
-    auto cast = mul.getLhs().getDefiningOp<arith::ExtFOp>();
-    auto mask = dyn_cast<arith::SelectOp>(*mul->getUsers().begin());
-    if (!cast || !cast->hasOneUse() || !cast.getIn().getDefiningOp<LoadOp>() ||
-        !mask || mask.getTrueValue() != mul || !mask.getResult().hasNUses(2) ||
-        (kj && (kj != cast.getIn() || gj != diff.getRhs())))
-      return;
-    kj = cast.getIn();
+    kj = key.getIn();
     gj = diff.getRhs();
-    diffs.push_back(diff);
     weights.push_back(mul);
+    exps.push_back(exp);
+    diffs.push_back(diff);
   }
-  if (!kj.hasNUses(2) || !gj.hasNUses(2) || rowK.getType() != kj.getType())
+  if (!kj.hasNUses(2) || !gj.hasNUses(2))
     return;
 
+  // Keep the history operations themselves and clone only the diagonal.
+  // The packed loop's normal cleanup drops the unused second conversion.
   OpBuilder b(weights.front());
   Location loc = loop.getLoc();
   Value history = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
                                           loop.getInductionVar(), row);
   auto pair = b.create<scf::IfOp>(loc, TypeRange{tile, tile}, history, true);
-  for (bool diagonal : {false, true}) {
-    OpBuilder::InsertionGuard guard(b);
-    b.setInsertionPointToStart(diagonal ? pair.elseBlock() : pair.thenBlock());
-    IRMapping map;
-    map.map(kj, diagonal ? rowK : kj);
-    map.map(gj, diagonal ? diffs.front().getLhs() : gj);
-    Value key =
-        b.clone(*weights.front().getLhs().getDefiningOp(), map)->getResult(0);
-    SmallVector<Value> results;
-    for (unsigned i = 0; i < 2; ++i) {
-      map.map(weights[i].getLhs(), key);
-      b.clone(*diffs[i], map);
-      b.clone(*exps[i], map);
-      results.push_back(b.clone(*weights[i], map)->getResult(0));
-    }
-    b.create<scf::YieldOp>(loc, results);
+  auto key = weights.front().getLhs();
+  weights.back()->setOperand(0, key);
+  even->setOperand(1, pair.getResult(0));
+  odd->setOperand(1, pair.getResult(1));
+  Block *body = pair.thenBlock();
+  key.getDefiningOp()->moveBefore(body, body->end());
+  for (unsigned i = 0; i < 2; ++i) {
+    diffs[i]->moveBefore(body, body->end());
+    exps[i]->moveBefore(body, body->end());
+    weights[i]->moveBefore(body, body->end());
   }
-
-  for (auto [weight, value] : llvm::zip(weights, pair.getResults())) {
-    auto cast = weight.getLhs().getDefiningOp<arith::ExtFOp>();
-    weight.getResult().replaceAllUsesWith(value);
-    weight.erase();
-    cast.erase();
-  }
-  for (auto [exp, diff] : llvm::zip(exps, diffs)) {
-    exp.erase();
-    diff.erase();
-  }
+  b.setInsertionPointToEnd(body);
+  b.create<scf::YieldOp>(loc, ValueRange{weights[0], weights[1]});
+  IRMapping diagonal;
+  diagonal.map(kj, rowK);
+  diagonal.map(gj, diffs.front().getLhs());
+  b.setInsertionPointToEnd(pair.elseBlock());
+  for (Operation &op : *body)
+    b.clone(op, diagonal);
 
   // Only the history branch needs a GM read. Run the resident diagonal
   // first so the first history DMA can overlap its vector instructions.
@@ -372,7 +356,9 @@ inline void groupPrefixWeights(scf::ForOp loop, Value row, Value rowK) {
 // The only caller has proved two adjacent K=256 rows from the same
 // 16-token subchunk. The even row contributes L in [1,15] columns and
 // the odd row contributes L+1. The partial-grid path is left untouched.
-inline void packPrefixStores(scf::ForOp loop, Value row, Value rowK) {
+inline void packPrefixStores(scf::ForOp loop, Value row, Value rowK,
+                             arith::SelectOp evenMask,
+                             arith::SelectOp oddMask) {
   SmallVector<StoreOp> writes(loop.getBody()->getOps<StoreOp>());
   SmallVector<StoreOp> diagonal(loop->getBlock()->getOps<StoreOp>());
   if (writes.size() != 4 || diagonal.size() != 2 || loop.getNumResults())
@@ -494,9 +480,12 @@ inline void packPrefixStores(scf::ForOp loop, Value row, Value rowK) {
   }
   for (StoreOp store : diagonal)
     store.erase();
-  loop.erase();
   if (h == 16)
-    groupPrefixWeights(packed, row, rowK);
+    groupPrefixWeights(
+        packed, row, rowK,
+        cast<arith::SelectOp>(map.lookup(evenMask.getOperation())),
+        cast<arith::SelectOp>(map.lookup(oddMask.getOperation())));
+  loop.erase();
   for (Operation &op :
        llvm::make_early_inc_range(llvm::reverse(*packed.getBody())))
     if (isOpTriviallyDead(&op))
@@ -589,7 +578,9 @@ inline LogicalResult pairPrefixRows(PrefixRows rows, IRMapping &map,
       if (isOpTriviallyDead(&op))
         op.erase();
 
-  packPrefixStores(loop, row, load(1));
+  auto evenMask = mapped(rows.weight);
+  auto oddMask = cast<arith::SelectOp>(second.lookup(evenMask.getOperation()));
+  packPrefixStores(loop, row, load(1), evenMask, oddMask);
 
   return success();
 }
@@ -818,12 +809,11 @@ inline void tryReorder(triton::FuncOp fn) {
       lanes.getResult().hasOneUse() &&
       canFuseHeads(loads, stores, sums, loop, batch, row, heads, valid, bh,
                    k)) {
-    PrefixRows rows{x64, seq, batch, row, loop, loads};
+    PrefixRows rows{x64, seq, batch, row, loop, loads, masked};
     auto fuse = [&](bool pair) {
       return fuseHeads(fn, rows, range, base, valid, bh, k, pair);
     };
-    if (k == 256 && canPairRows(fn, rows, stores, masked) &&
-        succeeded(fuse(true)))
+    if (k == 256 && canPairRows(fn, rows, stores) && succeeded(fuse(true)))
       return;
     if (succeeded(fuse(false)))
       return;
