@@ -280,85 +280,10 @@ inline bool canPairRows(triton::FuncOp fn, PrefixRows rows,
          lt.getLhs() == loop.getInductionVar() && lt.getRhs() == row;
 }
 
-// The matcher proved both rows use Kj * exp2(Gi - Gj). The odd row is
-// an exact clone, so carry the two masks through the IR mappings instead
-// of discovering the expression again in the packed loop.
-inline void groupPrefixWeights(scf::ForOp loop, Value row, Value rowK,
-                               arith::SelectOp even, arith::SelectOp odd) {
-  auto tile = cast<RankedTensorType>(even.getType());
-  if (tile.getEncoding() || !tile.getElementType().isF32() ||
-      tile.getShape() != ArrayRef<int64_t>{16, 256})
-    return;
-  SmallVector<arith::MulFOp> weights;
-  SmallVector<math::Exp2Op> exps;
-  SmallVector<arith::SubFOp> diffs;
-  Value kj, gj;
-  for (auto mask : {even, odd}) {
-    auto mul = mask.getTrueValue().getDefiningOp<arith::MulFOp>();
-    auto key = mul.getLhs().getDefiningOp<arith::ExtFOp>();
-    auto exp = mul.getRhs().getDefiningOp<math::Exp2Op>();
-    auto diff = exp.getOperand().getDefiningOp<arith::SubFOp>();
-    if (!mask.getResult().hasNUses(2) || !mul->hasOneUse() ||
-        !key->hasOneUse() || !exp->hasOneUse() || !diff->hasOneUse() ||
-        !loop.isDefinedOutsideOfLoop(diff.getLhs()) ||
-        (kj && (kj != key.getIn() || gj != diff.getRhs())))
-      return;
-    kj = key.getIn();
-    gj = diff.getRhs();
-    weights.push_back(mul);
-    exps.push_back(exp);
-    diffs.push_back(diff);
-  }
-  if (!kj.hasNUses(2) || !gj.hasNUses(2))
-    return;
-
-  // Keep the history operations themselves and clone only the diagonal.
-  // The packed loop's normal cleanup drops the unused second conversion.
-  OpBuilder b(weights.front());
-  Location loc = loop.getLoc();
-  Value history = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
-                                          loop.getInductionVar(), row);
-  auto pair = b.create<scf::IfOp>(loc, TypeRange{tile, tile}, history, true);
-  auto key = weights.front().getLhs();
-  weights.back()->setOperand(0, key);
-  even->setOperand(1, pair.getResult(0));
-  odd->setOperand(1, pair.getResult(1));
-  Block *body = pair.thenBlock();
-  key.getDefiningOp()->moveBefore(body, body->end());
-  for (unsigned i = 0; i < 2; ++i) {
-    diffs[i]->moveBefore(body, body->end());
-    exps[i]->moveBefore(body, body->end());
-    weights[i]->moveBefore(body, body->end());
-  }
-  b.setInsertionPointToEnd(body);
-  b.create<scf::YieldOp>(loc, ValueRange{weights[0], weights[1]});
-  IRMapping diagonal;
-  diagonal.map(kj, rowK);
-  diagonal.map(gj, diffs.front().getLhs());
-  b.setInsertionPointToEnd(pair.elseBlock());
-  for (Operation &op : *body)
-    b.clone(op, diagonal);
-
-  // Only the history branch needs a GM read. Run the resident diagonal
-  // first so the first history DMA can overlap its vector instructions.
-  // The packed loop has no cross-column reduction: reverse the logical j
-  // everywhere, including both masks, store offsets and the UB slice index.
-  Operation *first = &pair.thenBlock()->front();
-  kj.getDefiningOp()->moveBefore(first);
-  gj.getDefiningOp()->moveBefore(first);
-  b.setInsertionPointToStart(loop.getBody());
-  Value iv = loop.getInductionVar();
-  Value step = b.create<arith::SubIOp>(loc, iv, loop.getLowerBound());
-  Value column = b.create<arith::SubIOp>(loc, row, step);
-  iv.replaceAllUsesExcept(column, step.getDefiningOp());
-}
-
 // The only caller has proved two adjacent K=256 rows from the same
 // 16-token subchunk. The even row contributes L in [1,15] columns and
 // the odd row contributes L+1. The partial-grid path is left untouched.
-inline void packPrefixStores(scf::ForOp loop, Value row, Value rowK,
-                             arith::SelectOp evenMask,
-                             arith::SelectOp oddMask) {
+inline void packPrefixStores(scf::ForOp loop) {
   SmallVector<StoreOp> writes(loop.getBody()->getOps<StoreOp>());
   SmallVector<StoreOp> diagonal(loop->getBlock()->getOps<StoreOp>());
   if (writes.size() != 4 || diagonal.size() != 2 || loop.getNumResults())
@@ -480,11 +405,6 @@ inline void packPrefixStores(scf::ForOp loop, Value row, Value rowK,
   }
   for (StoreOp store : diagonal)
     store.erase();
-  if (h == 16)
-    groupPrefixWeights(
-        packed, row, rowK,
-        cast<arith::SelectOp>(map.lookup(evenMask.getOperation())),
-        cast<arith::SelectOp>(map.lookup(oddMask.getOperation())));
   loop.erase();
   for (Operation &op :
        llvm::make_early_inc_range(llvm::reverse(*packed.getBody())))
@@ -578,9 +498,7 @@ inline LogicalResult pairPrefixRows(PrefixRows rows, IRMapping &map,
       if (isOpTriviallyDead(&op))
         op.erase();
 
-  auto evenMask = mapped(rows.weight);
-  auto oddMask = cast<arith::SelectOp>(second.lookup(evenMask.getOperation()));
-  packPrefixStores(loop, row, load(1), evenMask, oddMask);
+  packPrefixStores(loop);
 
   return success();
 }

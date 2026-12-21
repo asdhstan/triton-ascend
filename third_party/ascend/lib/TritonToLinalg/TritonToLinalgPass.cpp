@@ -44,7 +44,6 @@
 #include "ascend/include/TritonToUnstructure/UnstructureConversionPass.h"
 #include "ascend/include/Utils/InterleaveOptimization.h"
 
-#include "bishengir/Dialect/HACC/Utils/Utils.h"
 #include "bishengir/Dialect/HFusion/IR/HFusion.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -2271,80 +2270,6 @@ TritonToLinalgPass::convertRemainingComputations(ModuleOp moduleOp) {
   return success();
 }
 
-// Keep the two consumers of each packed prefix weight together. On 950,
-// feeding them a bare scf.if result splits the sibling reductions into
-// separate vector loops. Give them one shared, bit-preserving SSA view
-// after canonicalization. The backend folds the views after VF grouping.
-static void sharePrefixWeightViews(scf::IfOp pair) {
-  if (pair.getNumResults() != 2 || !pair.elseBlock())
-    return;
-  auto loop = dyn_cast<scf::ForOp>(pair->getParentOp());
-  auto test = pair.getCondition().getDefiningOp<arith::CmpIOp>();
-  if (!loop || loop.getNumResults() != 2 || !test ||
-      test.getPredicate() != arith::CmpIPredicate::slt)
-    return;
-  // The diagonal-first loop uses j = row - (iv - start).
-  auto column = test.getLhs().getDefiningOp<arith::SubIOp>();
-  if (!column || column.getLhs() != test.getRhs())
-    return;
-  auto step = column.getRhs().getDefiningOp<arith::SubIOp>();
-  if (!step || step.getLhs() != loop.getInductionVar() ||
-      step.getRhs() != loop.getLowerBound())
-    return;
-  OpBuilder b(pair);
-  auto tile = RankedTensorType::get({16, 256}, b.getF32Type());
-  auto packed = RankedTensorType::get({16, 16}, b.getF32Type());
-  auto full = dyn_cast<scf::IfOp>(loop->getParentOp());
-  if (!full || loop->getBlock() != full.thenBlock() || !full.elseBlock())
-    return;
-  for (unsigned i = 0; i < 2; ++i) {
-    Value w = pair.getResult(i);
-    if (w.getType() != tile || !w.hasNUses(2) ||
-        loop.getResult(i).getType() != packed ||
-        !loop.getBody()->getTerminator()->getOperand(i)
-             .getDefiningOp<tensor::InsertSliceOp>())
-      return;
-    for (Operation *user : w.getUsers()) {
-      auto mul = dyn_cast<arith::MulFOp>(user);
-      if (!mul || mul.getRhs() != w || !mul->hasOneUse())
-        return;
-      auto sum = dyn_cast<linalg::ReduceOp>(*mul->getUsers().begin());
-      if (!sum || sum->getBlock() != loop.getBody() ||
-          sum.getDimensions() != ArrayRef<int64_t>{1} ||
-          sum.getNumResults() != 1 ||
-          !isa<arith::AddFOp>(sum->getRegion(0).front().front()))
-        return;
-    }
-  }
-  // Both branches compute Kj * exp2(Gi - Gj) twice with the same Kj/Gj.
-  // The diagonal must read the resident G of the first row.
-  for (Block *block : {pair.thenBlock(), pair.elseBlock()}) {
-    Value key, history;
-    for (Value result : block->getTerminator()->getOperands()) {
-      auto mul = result.getDefiningOp<arith::MulFOp>();
-      if (!mul || mul->getBlock() != block)
-        return;
-      auto exp = mul.getRhs().getDefiningOp<math::Exp2Op>();
-      if (!exp)
-        return;
-      auto diff = exp.getOperand().getDefiningOp<arith::SubFOp>();
-      if (!diff || (key && (key != mul.getLhs() || history != diff.getRhs())) ||
-          (!key && block == pair.elseBlock() && diff.getLhs() != diff.getRhs()))
-        return;
-      key = mul.getLhs();
-      history = diff.getRhs();
-    }
-  }
-
-  b.setInsertionPointAfter(pair);
-  for (Value weight : pair.getResults()) {
-    auto bits = b.create<arith::BitcastOp>(pair.getLoc(),
-                                           tile.clone(b.getI32Type()), weight);
-    Value view = b.create<arith::BitcastOp>(pair.getLoc(), tile, bits);
-    weight.replaceAllUsesExcept(view, bits.getOperation());
-  }
-}
-
 // Finalize the lowered IR in its existing order. Stride/cleanup failures
 // still mark the pass and continue; debug passes retain warning-only errors.
 LogicalResult TritonToLinalgPass::finalizeLoweredModule(ModuleOp moduleOp,
@@ -2389,9 +2314,6 @@ LogicalResult TritonToLinalgPass::finalizeLoweredModule(ModuleOp moduleOp,
 
   optimizeDiscreteDeinterleavedLoads(moduleOp);
   specializeFullRowCopies(moduleOp);
-  if (compileOn91095Flag && triton::ascend::isSimtTemplateMode(compileModeFlag) &&
-      hacc::utils::isAscend950(moduleOp))
-    moduleOp.walk(sharePrefixWeightViews);
 
   // Collapses call-site locations whose callee is an inlined Triton stdlib
   // helper (under site-packages) down to their caller (user-file) frame
