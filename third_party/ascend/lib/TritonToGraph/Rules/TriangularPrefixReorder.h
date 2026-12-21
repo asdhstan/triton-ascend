@@ -25,83 +25,68 @@ inline bool constant(Value v, int64_t expected) {
   return matchPattern(v, m_ConstantInt(&c)) && c.getSExtValue() == expected;
 }
 
-inline bool splatInt(Value v, int64_t expected) {
-  auto c = v.getDefiningOp<arith::ConstantOp>();
-  if (!c)
-    return false;
-  auto dense = dyn_cast<DenseIntElementsAttr>(c.getValue());
-  return dense && dense.isSplat() &&
-         dense.getSplatValue<APInt>().getSExtValue() == expected;
+using matchers::m_Any;
+using matchers::m_Val;
+
+// Match scalar and splat strides without accepting arbitrary folded
+// expressions.
+struct IntConstant {
+  int64_t expected;
+  bool match(Value v) const {
+    return v.getDefiningOp<arith::ConstantOp>() && constant(v, expected);
+  }
+};
+
+inline auto scaled(Value index, int64_t stride) {
+  return m_Op<arith::MulIOp>(m_Val(index), IntConstant{stride});
 }
 
-template <typename Op> bool binary(Value value, Value lhs, Value rhs) {
-  auto op = value.getDefiningOp<Op>();
-  return op && op.getLhs() == lhs && op.getRhs() == rhs;
-}
-
-inline bool scaled(Value v, Value index, int64_t stride) {
-  auto mul = v.getDefiningOp<arith::MulIOp>();
-  return mul && mul.getLhs() == index && constant(mul.getRhs(), stride);
-}
-
-// Recognize start = (row / BT) * BT + ((row % BT) / 16) * 16,
-// end = min(row + 1, min(T, start + 16)).
+// start = (row / BT) * BT + ((row % BT) / 16) * 16
+// end = min(row + 1, min(T, start + 16))
 inline bool prefix(scf::ForOp loop, Value row, Value length, int64_t bt) {
-  auto start = loop.getLowerBound().getDefiningOp<arith::AddIOp>();
-  auto stop = loop.getUpperBound().getDefiningOp<arith::MinSIOp>();
-  if (!start || !stop || !constant(loop.getStep(), 1) || loop.getNumResults())
+  Value width, inner;
+  auto chunk = m_Op<arith::DivSIOp>(m_Val(row), m_Any(&width));
+  auto outer = m_Op<arith::MulIOp>(chunk, IntConstant{bt});
+  if (loop.getNumResults() || !constant(loop.getStep(), 1) ||
+      !matchPattern(loop.getLowerBound(),
+                    m_Op<arith::AddIOp>(outer, m_Any(&inner))) ||
+      !constant(width, bt))
     return false;
-  auto outer = start.getLhs().getDefiningOp<arith::MulIOp>();
-  auto inner = start.getRhs().getDefiningOp<arith::MulIOp>();
-  if (!outer || !inner || !constant(outer.getRhs(), bt) ||
-      !constant(inner.getRhs(), 16))
-    return false;
-  auto chunk = outer.getLhs().getDefiningOp<arith::DivSIOp>();
-  auto sub = inner.getLhs().getDefiningOp<arith::DivSIOp>();
-  if (!chunk || chunk.getLhs() != row || !constant(chunk.getRhs(), bt) ||
-      !sub || !constant(sub.getRhs(), 16) ||
-      !binary<arith::RemSIOp>(sub.getLhs(), row, chunk.getRhs()))
-    return false;
-  auto next = stop.getLhs().getDefiningOp<arith::AddIOp>();
-  auto cap = stop.getRhs().getDefiningOp<arith::MinSIOp>();
-  if (!next || next.getLhs() != row || !constant(next.getRhs(), 1) || !cap ||
-      cap.getLhs() != length)
-    return false;
-  auto end = cap.getRhs().getDefiningOp<arith::AddIOp>();
-  return end && end.getLhs() == start && constant(end.getRhs(), 16);
+  auto offset = m_Op<arith::RemSIOp>(m_Val(row), m_Val(width));
+  auto sub = m_Op<arith::DivSIOp>(offset, IntConstant{16});
+  auto next = m_Op<arith::AddIOp>(m_Val(row), IntConstant{1});
+  auto end = m_Op<arith::AddIOp>(m_Val(loop.getLowerBound()), IntConstant{16});
+  auto cap = m_Op<arith::MinSIOp>(m_Val(length), end);
+  return matchPattern(inner, m_Op<arith::MulIOp>(sub, IntConstant{16})) &&
+         matchPattern(loop.getUpperBound(), m_Op<arith::MinSIOp>(next, cap));
 }
+
+// Both score stores have the form splat(origin) + lane + splat(column).
+struct ScoreAddress {
+  Value origin, lane, column;
+
+  bool match(StoreOp store) {
+    auto base = m_Op<SplatOp>(m_Any(&origin));
+    auto col = m_Op<SplatOp>(m_Any(&column));
+    auto offset = m_Op<arith::AddIOp>(m_Any(&lane), col);
+    return matchPattern(store.getPtr(), m_Op<AddPtrOp>(base, offset));
+  }
+};
 
 inline bool scoreStore(StoreOp store, Value output, Value batch, Value row,
                        Value heads, scf::ForOp loop, int64_t h, int64_t width) {
-  // Base + (batch + row) * H * width + heads * width + column.
-  auto ptr = store.getPtr().getDefiningOp<AddPtrOp>();
-  if (!ptr)
+  ScoreAddress addr;
+  auto offset =
+      m_Op<arith::AddIOp>(scaled(batch, h * width), scaled(row, h * width));
+  if (!addr.match(store) || !matchPattern(addr.lane, scaled(heads, width)) ||
+      !matchPattern(addr.origin, m_Op<AddPtrOp>(m_Val(output), offset)))
     return false;
-  auto base = ptr.getPtr().getDefiningOp<SplatOp>();
-  auto off = ptr.getOffset().getDefiningOp<arith::AddIOp>();
-  if (!base || !off)
-    return false;
-  auto origin = base.getSrc().getDefiningOp<AddPtrOp>();
-  auto lane = off.getLhs().getDefiningOp<arith::MulIOp>();
-  auto column = off.getRhs().getDefiningOp<SplatOp>();
-  if (!origin || origin.getPtr() != output || !lane || lane.getLhs() != heads ||
-      !splatInt(lane.getRhs(), width) || !column)
-    return false;
-  auto offset = origin.getOffset().getDefiningOp<arith::AddIOp>();
-  if (!offset || !scaled(offset.getLhs(), batch, h * width) ||
-      !scaled(offset.getRhs(), row, h * width))
-    return false;
-  Value j = loop.getInductionVar();
-  if (width != 16) {
-    auto rem = column.getSrc().getDefiningOp<arith::RemSIOp>();
-    return rem && rem.getLhs() == j && constant(rem.getRhs(), width);
-  }
-  auto add = column.getSrc().getDefiningOp<arith::AddIOp>();
-  if (!add || add.getLhs() != j)
-    return false;
-  auto neg = add.getRhs().getDefiningOp<arith::SubIOp>();
-  return neg && constant(neg.getLhs(), 0) &&
-         neg.getRhs() == loop.getLowerBound();
+  auto j = m_Val(loop.getInductionVar());
+  if (width != 16)
+    return matchPattern(addr.column,
+                        m_Op<arith::RemSIOp>(j, IntConstant{width}));
+  auto neg = m_Op<arith::SubIOp>(IntConstant{0}, m_Val(loop.getLowerBound()));
+  return matchPattern(addr.column, m_Op<arith::AddIOp>(j, neg));
 }
 
 inline Value loadRoot(Value ptr) {
@@ -120,36 +105,28 @@ inline bool isSum(ReduceOp op) {
   Block &b = op.getCombineOp().front();
   return b.getNumArguments() == 2 && b.getOperations().size() == 2 &&
          isa<arith::AddFOp>(b.front()) &&
-         binary<arith::AddFOp>(b.back().getOperand(0), b.getArgument(0),
-                               b.getArgument(1));
+         matchPattern(b.back().getOperand(0),
+                      m_Op<arith::AddFOp>(m_Val(b.getArgument(0)),
+                                          m_Val(b.getArgument(1))));
 }
 
 // Recover the exact contiguous [head, channel] tile. Checking just the root
 // pointer would also admit gathered/permuted input rows.
 inline bool contiguousTile(LoadOp load, Value batch, Value row, Value heads,
                            Value channels, int64_t h, int64_t k) {
-  auto p = load.getPtr().getDefiningOp<AddPtrOp>();
-  if (!p)
+  Value root, expanded;
+  auto stride = m_Op<arith::MulIOp>(m_Any(&expanded), IntConstant{k});
+  auto slice = m_Op<AddPtrOp>(m_Op<SplatOp>(m_Any(&root)), stride);
+  auto cols = m_Op<BroadcastOp>(m_Val(channels));
+  if (!matchPattern(load.getPtr(),
+                    m_Op<AddPtrOp>(m_Op<BroadcastOp>(slice), cols)))
     return false;
-  auto rows = p.getPtr().getDefiningOp<BroadcastOp>();
-  auto cols = p.getOffset().getDefiningOp<BroadcastOp>();
-  if (!rows || !cols || cols.getSrc() != channels)
-    return false;
-  auto slice = rows.getSrc().getDefiningOp<AddPtrOp>();
-  if (!slice)
-    return false;
-  auto base = slice.getPtr().getDefiningOp<SplatOp>();
-  auto stride = slice.getOffset().getDefiningOp<arith::MulIOp>();
-  if (!base || !stride || !splatInt(stride.getRhs(), k))
-    return false;
-  auto expanded = stride.getLhs().getDefiningOp<ExpandDimsOp>();
-  auto root = base.getSrc().getDefiningOp<AddPtrOp>();
-  if (!expanded || expanded.getAxis() != 1 || expanded.getSrc() != heads ||
-      !root || !isa<BlockArgument>(root.getPtr()))
-    return false;
-  auto offset = root.getOffset().getDefiningOp<arith::AddIOp>();
-  return offset && scaled(offset.getLhs(), batch, h * k) &&
-         scaled(offset.getRhs(), row, h * k);
+  auto lanes = expanded.getDefiningOp<ExpandDimsOp>();
+  auto ptr = root.getDefiningOp<AddPtrOp>();
+  auto offset = m_Op<arith::AddIOp>(scaled(batch, h * k), scaled(row, h * k));
+  return lanes && lanes.getAxis() == 1 && lanes.getSrc() == heads && ptr &&
+         isa<BlockArgument>(ptr.getPtr()) &&
+         matchPattern(ptr.getOffset(), offset);
 }
 
 inline bool canFuseHeads(ArrayRef<LoadOp> loads, ArrayRef<StoreOp> stores,
@@ -172,7 +149,7 @@ inline bool canFuseHeads(ArrayRef<LoadOp> loads, ArrayRef<StoreOp> stores,
     return false;
   auto check = krow.getSrc().getDefiningOp<arith::CmpIOp>();
   if (!check || check.getPredicate() != arith::CmpIPredicate::slt ||
-      !splatInt(check.getRhs(), k))
+      !IntConstant{k}.match(check.getRhs()))
     return false;
   auto columns = check.getLhs().getDefiningOp<MakeRangeOp>();
   if (!columns || columns.getStart() != 0 ||
@@ -247,7 +224,8 @@ struct PrefixRows {
 // The two history loads must be interchangeable with their current-row
 // counterparts on the diagonal. Reject extra control flow or PID users.
 inline bool canPairRows(triton::FuncOp fn, PrefixRows rows,
-                        SmallVectorImpl<StoreOp> &stores) {
+                        SmallVectorImpl<StoreOp> &stores,
+                        arith::SelectOp weight) {
   auto &entry = fn.getRegion().front();
   auto branch = dyn_cast<cf::CondBranchOp>(entry.getTerminator());
   auto [id, sequence, batch, mod, loop, loads] = rows;
@@ -280,37 +258,24 @@ inline bool canPairRows(triton::FuncOp fn, PrefixRows rows,
   // P1 already established that both reductions share this operand.
   LoadOp query = loads.front();
   auto both = query.getMask().getDefiningOp<arith::AndIOp>();
-  auto sums = loop.getBody()->getOps<ReduceOp>();
-  if (!both || sums.empty())
-    return false;
-  auto first = *sums.begin();
-  auto product = first.getSrcs()[0].getDefiningOp<arith::MulFOp>();
-  if (!product)
-    return false;
-  auto weight = product.getRhs().getDefiningOp<arith::SelectOp>();
-  if (!weight || weight.getCondition() != both.getRhs() ||
+  if (!weight || !both || weight.getCondition() != both.getRhs() ||
       !matchPattern(weight.getFalseValue(), m_PosZeroFloat()))
     return false;
   for (Operation *user : row.getUsers())
     if (user->getBlock() == &entry && user != cond.getOperation())
       return false;
 
-  // Pin the output scale and strict-lower diagonal predicate.
-  auto trunc = stores[0].getValue().getDefiningOp<arith::TruncFOp>();
-  auto kk = stores[1].getValue().getDefiningOp<arith::MulFOp>();
-  if (!trunc || !kk)
+  // canFuseHeads has already checked the reductions on the left.
+  Value pred;
+  auto scale = m_Op<SplatOp>(m_Val(fn.getArgument(6)));
+  auto select =
+      m_Op<arith::SelectOp>(m_Any(&pred), m_OneFloat(), m_PosZeroFloat());
+  auto qk = m_Op<arith::MulFOp>(m_Any(), scale);
+  auto kk = m_Op<arith::MulFOp>(m_Any(), m_Op<SplatOp>(select));
+  if (!matchPattern(stores[0].getValue(), m_Op<arith::TruncFOp>(qk)) ||
+      !matchPattern(stores[1].getValue(), kk))
     return false;
-  auto qk = trunc.getIn().getDefiningOp<arith::MulFOp>();
-  auto mask = kk.getRhs().getDefiningOp<SplatOp>();
-  if (!qk || !mask)
-    return false;
-  auto scale = qk.getRhs().getDefiningOp<SplatOp>();
-  auto select = mask.getSrc().getDefiningOp<arith::SelectOp>();
-  if (!scale || scale.getSrc() != fn.getArgument(6) || !select ||
-      !matchPattern(select.getTrueValue(), m_OneFloat()) ||
-      !matchPattern(select.getFalseValue(), m_PosZeroFloat()))
-    return false;
-  auto lt = select.getCondition().getDefiningOp<arith::CmpIOp>();
+  auto lt = pred.getDefiningOp<arith::CmpIOp>();
   return lt && lt.getPredicate() == arith::CmpIPredicate::slt &&
          lt.getLhs() == loop.getInductionVar() && lt.getRhs() == row;
 }
@@ -408,65 +373,45 @@ inline void groupPrefixWeights(scf::ForOp loop, Value row, Value rowK) {
 // 16-token subchunk. The even row contributes L in [1,15] columns and
 // the odd row contributes L+1. The partial-grid path is left untouched.
 inline void packPrefixStores(scf::ForOp loop, Value row, Value rowK) {
-  SmallVector<StoreOp> writes;
-  for (auto s : loop.getBody()->getOps<StoreOp>())
-    writes.push_back(s);
-  for (auto s : loop->getBlock()->getOps<StoreOp>())
-    writes.push_back(s);
-  if (writes.size() != 6 || loop.getNumResults())
+  SmallVector<StoreOp> writes(loop.getBody()->getOps<StoreOp>());
+  SmallVector<StoreOp> diagonal(loop->getBlock()->getOps<StoreOp>());
+  if (writes.size() != 4 || diagonal.size() != 2 || loop.getNumResults())
     return;
-  SmallVector<Value> base, lanes, widths;
-  int64_t h = 0;
-  for (auto [i, item] : llvm::enumerate(writes)) {
-    StoreOp s = item;
-    auto ty = dyn_cast<RankedTensorType>(s.getValue().getType());
-    if (!ty || ty.getRank() != 1 || ty.getEncoding() ||
-        (ty.getDimSize(0) != 8 && ty.getDimSize(0) != 16) ||
-        (i % 2 ? !ty.getElementType().isF32()
-               : !ty.getElementType().isBF16()) ||
-        (i && ty.getDimSize(0) != h) || !s.getBoundaryCheck().empty() ||
-        !s.getMask() || !s->getDiscardableAttrs().empty() ||
-        s.getMask() != writes.front().getMask() ||
-        !loop.isDefinedOutsideOfLoop(s.getMask()) ||
-        (i < 4) != (s->getBlock() == loop.getBody()))
+
+  // The odd row and its diagonal are exact clones of the even row's two
+  // stores. Check store policy once and use the odd row's address operands.
+  auto odd = MutableArrayRef<StoreOp>(writes).drop_front(2);
+  ScoreAddress addr[2];
+  auto headMask = odd.front().getMask();
+  if (!headMask || !loop.isDefinedOutsideOfLoop(headMask))
+    return;
+  auto heads = dyn_cast<RankedTensorType>(headMask.getType());
+  if (!heads || heads.getRank() != 1)
+    return;
+  int64_t h = heads.getDimSize(0);
+  auto trunc = odd[0].getValue().getDefiningOp<arith::TruncFOp>();
+  if ((h != 8 && h != 16) || !trunc || trunc->hasAttr("roundingmode") ||
+      !getElementTypeOrSelf(trunc.getIn()).isF32())
+    return;
+  for (auto [i, store] : llvm::enumerate(odd)) {
+    auto ty = dyn_cast<RankedTensorType>(store.getValue().getType());
+    if (!ty || ty.getShape() != ArrayRef<int64_t>{h} || ty.getEncoding() ||
+        (i ? !ty.getElementType().isF32() : !ty.getElementType().isBF16()) ||
+        !store.getBoundaryCheck().empty() ||
+        !store->getDiscardableAttrs().empty() ||
+        store->getAttrDictionary() != diagonal[i]->getAttrDictionary() ||
+        store.getMask() != headMask || writes[i].getMask() != headMask ||
+        diagonal[i].getMask() != headMask || !addr[i].match(store) ||
+        !loop.isDefinedOutsideOfLoop(addr[i].origin) ||
+        !loop.isDefinedOutsideOfLoop(addr[i].lane))
       return;
-    h = ty.getDimSize(0);
-    if (!(i % 2)) {
-      auto trunc = s.getValue().getDefiningOp<arith::TruncFOp>();
-      if (!trunc || !getElementTypeOrSelf(trunc.getIn()).isF32() ||
-          trunc->hasAttr("roundingmode"))
-        return;
-    }
-    if (i >= 4) {
-      if (s->getAttrDictionary() != writes[i - 2]->getAttrDictionary())
-        return;
-      continue;
-    }
-    // scoreStore proved origin + head * width + column. Require the
-    // origin and head offsets to dominate the loop, too.
-    auto ptr = s.getPtr().getDefiningOp<AddPtrOp>();
-    if (!ptr)
-      return;
-    auto origin = ptr.getPtr().getDefiningOp<SplatOp>();
-    auto off = ptr.getOffset().getDefiningOp<arith::AddIOp>();
-    if (!origin || !off)
-      return;
-    Value lane = off.getLhs();
-    if (!loop.isDefinedOutsideOfLoop(origin.getSrc()) ||
-        !loop.isDefinedOutsideOfLoop(lane))
-      return;
-    base.push_back(origin.getSrc());
-    lanes.push_back(lane);
-    if (!(i % 2)) {
-      auto col = off.getRhs().getDefiningOp<SplatOp>();
-      if (!col)
-        return;
-      auto rem = col.getSrc().getDefiningOp<arith::RemSIOp>();
-      if (!rem || !loop.isDefinedOutsideOfLoop(rem.getRhs()))
-        return;
-      widths.push_back(rem.getRhs());
-    }
   }
+  Value width;
+  if (!matchPattern(
+          addr[0].column,
+          m_Op<arith::RemSIOp>(m_Val(loop.getInductionVar()), m_Any(&width))) ||
+      !loop.isDefinedOutsideOfLoop(width))
+    return;
 
   auto loc = loop.getLoc();
   OpBuilder b(loop);
@@ -476,8 +421,6 @@ inline void packPrefixStores(scf::ForOp loop, Value row, Value rowK) {
   // in [column, head] order so each append writes H contiguous floats.
   // The existing BF16 truncation is applied once after the transpose.
   // Every element in the store mask is initialized by the loop or diagonal.
-  auto odd = MutableArrayRef<StoreOp>(writes).slice(2, 2);
-  auto diagonal = ArrayRef<StoreOp>(writes).take_back(2);
   SmallVector<Value> initial;
   for (unsigned i = 0; i < odd.size(); ++i)
     initial.push_back(b.create<tensor::EmptyOp>(loc, ArrayRef<int64_t>{16, h},
@@ -519,7 +462,7 @@ inline void packPrefixStores(scf::ForOp loop, Value row, Value rowK) {
     Value x = b.create<ExpandDimsOp>(loc, v, axis);
     return b.create<BroadcastOp>(loc, t, x);
   };
-  Value headOK = expand(writes.front().getMask(), 1);
+  Value headOK = expand(headMask, 1);
   Value offsets = expand(range, 0);
   Value len = b.create<arith::TruncIOp>(loc, b.getI32Type(), count);
   len = b.create<arith::AddIOp>(loc, len,
@@ -536,21 +479,21 @@ inline void packPrefixStores(scf::ForOp loop, Value row, Value rowK) {
     if (i == 0)
       value = b.create<arith::TruncFOp>(
           loc, RankedTensorType::get({h, 16}, b.getBF16Type()), tile);
-    Value p = base[i + 2];
+    Value p = addr[i].origin;
     if (i == 0) {
-      Value first = b.create<arith::RemSIOp>(loc, start, widths[1]);
+      Value first = b.create<arith::RemSIOp>(loc, start, width);
       p = b.create<AddPtrOp>(loc, p.getType(), p, first);
     }
     auto ptrTy = RankedTensorType::get({h, 16}, p.getType());
     Value origin = b.create<SplatOp>(loc, ptrTy, p);
     Value rows =
-        b.create<AddPtrOp>(loc, ptrTy, origin, expand(lanes[i + 2], 1));
+        b.create<AddPtrOp>(loc, ptrTy, origin, expand(addr[i].lane, 1));
     Value ptr = b.create<AddPtrOp>(loc, ptrTy, rows, offsets);
     b.create<StoreOp>(old.getLoc(), ptr, value, mask, old.getCache(),
                       old.getEvict());
   }
-  writes[5].erase();
-  writes[4].erase();
+  for (StoreOp store : diagonal)
+    store.erase();
   loop.erase();
   if (h == 16)
     groupPrefixWeights(packed, row, rowK);
@@ -800,26 +743,18 @@ inline void tryReorder(triton::FuncOp fn) {
         (i >= 4) != (load->getBlock() == loop.getBody()))
       return;
   }
-  auto castInput = [](Value v) -> Value {
-    auto ext = v.getDefiningOp<arith::ExtFOp>();
-    return ext ? ext.getIn() : Value();
-  };
+  auto ext = [&](unsigned i) { return m_Op<arith::ExtFOp>(m_Val(loads[i])); };
   auto a = sums[0].getSrcs()[0].getDefiningOp<arith::MulFOp>();
   auto b = sums[1].getSrcs()[0].getDefiningOp<arith::MulFOp>();
   if (!a || !b || a.getRhs() != b.getRhs() || a->getBlock() != loop.getBody() ||
-      b->getBlock() != loop.getBody() ||
-      castInput(a.getLhs()) != loads[0].getResult())
+      b->getBlock() != loop.getBody() || !matchPattern(a.getLhs(), ext(0)) ||
+      !matchPattern(b.getLhs(), m_Op<arith::MulFOp>(ext(1), ext(3))))
     return;
-  auto kb = b.getLhs().getDefiningOp<arith::MulFOp>();
-  Value weight = a.getRhs();
-  if (auto mask = weight.getDefiningOp<arith::SelectOp>())
-    weight = mask.getTrueValue();
-  auto mul = weight.getDefiningOp<arith::MulFOp>();
-  if (!kb || castInput(kb.getLhs()) != loads[1].getResult() ||
-      castInput(kb.getRhs()) != loads[3].getResult() || !mul ||
-      castInput(mul.getLhs()) != loads[4].getResult() ||
-      mul.getRhs() != exps[0].getResult() ||
-      !binary<arith::SubFOp>(exps[0].getOperand(), loads[2], loads[5]))
+  auto masked = a.getRhs().getDefiningOp<arith::SelectOp>();
+  Value weight = masked ? masked.getTrueValue() : a.getRhs();
+  if (!matchPattern(weight, m_Op<arith::MulFOp>(ext(4), m_Val(exps[0]))) ||
+      !matchPattern(exps[0].getOperand(),
+                    m_Op<arith::SubFOp>(m_Val(loads[2]), m_Val(loads[5]))))
     return;
 
   Value x = ids[0].getResult(), y = ids[1].getResult();
@@ -845,8 +780,8 @@ inline void tryReorder(triton::FuncOp fn) {
     return;
   auto t = row.getRhs().getDefiningOp<arith::ExtSIOp>();
   auto batch = dyn_cast<arith::MulIOp>(*seq.getResult().getUsers().begin());
-  if (!t || t.getIn() != fn.getArgument(8) || !batch ||
-      !binary<arith::MulIOp>(batch, seq, t))
+  if (!t || t.getIn() != fn.getArgument(8) || !batch || batch.getLhs() != seq ||
+      batch.getRhs() != t)
     return;
 
   if (!stores[0].getMask() || stores[0].getMask() != stores[1].getMask() ||
@@ -855,14 +790,14 @@ inline void tryReorder(triton::FuncOp fn) {
     return;
   auto valid = stores[0].getMask().getDefiningOp<arith::CmpIOp>();
   if (!valid || valid.getPredicate() != arith::CmpIPredicate::slt ||
-      !splatInt(valid.getRhs(), 2 * bh))
+      !IntConstant{2 * bh}.match(valid.getRhs()))
     return;
   auto heads = valid.getLhs().getDefiningOp<arith::AddIOp>();
   if (!heads)
     return;
   auto base = heads.getLhs().getDefiningOp<SplatOp>();
   auto lanes = heads.getRhs().getDefiningOp<arith::ExtSIOp>();
-  if (!base || !scaled(base.getSrc(), y64, bh) || !lanes)
+  if (!base || !matchPattern(base.getSrc(), scaled(y64, bh)) || !lanes)
     return;
   auto range = lanes.getIn().getDefiningOp<MakeRangeOp>();
   if (!range || range.getStart() != 0 ||
@@ -887,7 +822,8 @@ inline void tryReorder(triton::FuncOp fn) {
     auto fuse = [&](bool pair) {
       return fuseHeads(fn, rows, range, base, valid, bh, k, pair);
     };
-    if (k == 256 && canPairRows(fn, rows, stores) && succeeded(fuse(true)))
+    if (k == 256 && canPairRows(fn, rows, stores, masked) &&
+        succeeded(fuse(true)))
       return;
     if (succeeded(fuse(false)))
       return;

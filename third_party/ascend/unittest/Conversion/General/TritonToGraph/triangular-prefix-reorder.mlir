@@ -5,6 +5,9 @@
 // RUN: sed 's/math.exp2/math.exp/g' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=MISS
 // RUN: sed 's/tt.addptr %arg4,/tt.addptr %arg0,/g' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=MISS
 // RUN: sed 's/arith.remsi %arg9, %c128_i64/arith.remsi %arg9, %c16_i64/g' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=MISS
+// RUN: sed 's/arith.divsi %10, %c16_i64/arith.divsi %10, %c128_i64/' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=MISS
+// RUN: sed 's/arith.addi %arg9, %80/arith.addi %arg9, %c1_i64/' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=MISS
+// RUN: sed 's/arith.subf %61, %95/arith.subf %95, %61/' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=MISS
 // RUN: sed 's/arith.addi %15, %81/arith.addi %15, %26/g' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=P0
 // RUN: sed 's/tt.store %117, %108/tt.store %117, %102/g' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=P0
 // RUN: sed 's/arith.cmpi sge, %7, %4/arith.cmpi sge, %7, %3/g' %s | triton-opt -graph-optimize='compile-on-910-95=true' | FileCheck %s --check-prefix=P0
