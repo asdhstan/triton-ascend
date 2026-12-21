@@ -45,7 +45,7 @@ public:
   LogicalResult
   analyzeVariation(int axis,
                    const llvm::DenseSet<Operation *> &replicatedLoads = {});
-  BatchResult<bool> analyzeAggregation();
+  BatchResult<bool> analyzeAggregation(bool independentTiles);
 };
 } // namespace mlir::triton::cfg
 #endif

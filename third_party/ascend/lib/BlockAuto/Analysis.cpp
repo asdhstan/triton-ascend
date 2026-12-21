@@ -691,6 +691,15 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
            std::ceil(std::log2(double(std::min<int64_t>(extent, lanes)))));
       double latency =
           combines * (steps * Rate{}.latency + std::max(0.0, groups - 1));
+      // With the program dimension innermost, one vector instruction
+      // combines an entire batch of independent rows, not one horizontal
+      // reduction per row. Keep the original reduction depth for latency.
+      if (name == "tt.reduce" && module->hasAttr("ta.batch_tiles") &&
+          input.getRank() == 3 && input.getDimSize(0) == lanes &&
+          axis.getInt()) {
+        throughput = combines * (groups / lanes) * (extent - 1);
+        latency = combines * (steps * Rate{}.latency + groups / lanes - 1);
+      }
       if (name == "tt.scan") {
         // A prefix scan retains every lane at every shuffle/combine step;
         // reduction shrinks the active domain and cannot share this cost.

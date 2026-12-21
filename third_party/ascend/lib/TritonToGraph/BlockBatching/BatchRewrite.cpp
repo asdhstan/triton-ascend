@@ -20,8 +20,10 @@
 #include "TritonToGraph/BlockBatching/ShapeModels.h"
 #include "TritonToGraph/ProgramGridTransform.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -683,6 +685,61 @@ SmallVector<int64_t, 3> staticGridExtents(ModuleOp module) {
   }
   return extents;
 }
+
+// Only remove the source tail when the runtime contract covers exactly
+// the active one-dimensional domain. Keep all ordinary effect checks.
+static bool foldFullProgramGuard(triton::FuncOp f, int64_t factor) {
+  auto grid = staticGridExtents(f->getParentOfType<ModuleOp>());
+  if (grid.size() != 3 || grid[1] != 1 || grid[2] != 1 || grid[0] % factor ||
+      f.getBody().getBlocks().size() != 3)
+    return false;
+  auto &entry = f.getBody().front();
+  auto branch = dyn_cast<cf::CondBranchOp>(entry.getTerminator());
+  if (!branch || branch.getTrueDest() == branch.getFalseDest())
+    return false;
+  auto *exit = branch.getTrueDest(), *body = branch.getFalseDest();
+  auto cmp = branch.getCondition().getDefiningOp<arith::CmpIOp>();
+  APInt bound;
+  if (!exit->hasOneUse() || !body->hasOneUse() || exit->getNumArguments() ||
+      body->getNumArguments() ||
+      !isa<triton::ReturnOp>(exit->getTerminator()) ||
+      !exit->without_terminator().empty() ||
+      !isa<triton::ReturnOp>(body->getTerminator()) || !cmp ||
+      cmp.getPredicate() != arith::CmpIPredicate::sge || !cmp->hasOneUse() ||
+      !matchPattern(cmp.getRhs(), m_ConstantInt(&bound)) ||
+      bound.getSExtValue() != grid[0])
+    return false;
+  auto pid = cmp.getLhs().getDefiningOp<triton::GetProgramIdOp>();
+  if (!pid || static_cast<int>(pid.getAxis()) != 0)
+    return false;
+  // Restrict the additional layout to straight-line, short FP32 reductions.
+  // Every reduction stays inside its original program; the outer batch
+  // dimension is added by the existing lane rewriter.
+  if (llvm::any_of(entry, [](Operation &op) { return op.getNumRegions(); }) ||
+      llvm::any_of(*body, [](Operation &op) {
+        return op.getNumRegions() && !isa<triton::ReduceOp>(op);
+      }))
+    return false;
+  unsigned axes = 0;
+
+  for (auto reduce : body->getOps<triton::ReduceOp>()) {
+    auto type = dyn_cast<RankedTensorType>(reduce.getOperand(0).getType());
+    if (!type || !type.hasStaticShape() || type.getRank() != 2 ||
+        !type.getElementType().isF32() || type.getNumElements() > 256 ||
+        type.getDimSize(0) < 2 || type.getDimSize(1) < 2 ||
+        static_cast<unsigned>(reduce.getAxis()) > 1)
+      return false;
+    axes |= 1u << reduce.getAxis();
+  }
+  if (axes != 3)
+    return false;
+  branch.erase();
+  cmp.erase();
+  exit->erase();
+  entry.getOperations().splice(entry.end(), body->getOperations());
+  body->erase();
+  return true;
+}
 } // namespace
 
 // Shared source analysis, with exactly the existing CV/VV effect rules.
@@ -830,13 +887,15 @@ rewriteImpl(ModuleOp module, BatchRequest request,
   // apply it across matrix operand dimensions in this first CV implementation.
   if (request.cv)
     request.semanticOnly = true;
-  if (module->hasAttr("hacc.block_mapping_owner") ||
+  if (module->hasAttr("ta.batch_tiles") ||
+      module->hasAttr("hacc.block_mapping_owner") ||
       module->hasAttr(kProgramGridTransformsAttr) ||
       module->hasAttr("hacc.coalesce_factor"))
     return reject("ALREADY_MAPPED");
   for (Operation &op : *module.getBody())
     if (!isa<triton::FuncOp>(op))
       return reject("UNSUPPORTED_MODULE_OPERATION");
+  bool fullTiles = false;
   triton::FuncOp function;
   for (auto f : module.getOps<triton::FuncOp>()) {
     diagnosticOp = f.getOperation();
@@ -845,7 +904,9 @@ rewriteImpl(ModuleOp module, BatchRequest request,
     // Early returns lower to cf.cond_br and create multiple body blocks.
     // Distinguish this from multiple public entry points: Liger llama4_rope,
     // cross_entropy and grpo_loss each have one entry but can have this CFG.
-    // Reject the form with a diagnostic that identifies the actual cause.
+    // Preserve the original refusal except for full, guarded reduction tiles.
+    fullTiles = !request.cv && request.axis == -1 && request.factor == 64 &&
+                foldFullProgramGuard(f, request.factor);
     if (f.getBody().getBlocks().size() != 1)
       return reject("MULTI_BLOCK_ENTRY_BODY");
     function = f;
@@ -992,7 +1053,7 @@ rewriteImpl(ModuleOp module, BatchRequest request,
   }
   BatchAnalyzer analyzer(function, indexBits, workspace);
   if (!request.cv) {
-    auto aggregation = analyzer.analyzeAggregation();
+    auto aggregation = analyzer.analyzeAggregation(fullTiles);
     if (!aggregation.hasValue()) {
       if (aggregation.status() == decltype(aggregation)::Status::InternalError)
         return module.emitError(aggregation.diagnostic().reason), failure();
@@ -1000,6 +1061,8 @@ rewriteImpl(ModuleOp module, BatchRequest request,
       return reject(analyzer.reason);
     }
   }
+  if (fullTiles && report.operations["tt.reduce"] < 4)
+    return reject("MULTI_BLOCK_ENTRY_BODY");
   if (request.cv && !report.operations.count("tt.dot"))
     return reject("CV_DOT_REQUIRED");
   // The runtime guard proves every original axis. Prefer the first used axis
@@ -1585,6 +1648,8 @@ rewriteImpl(ModuleOp module, BatchRequest request,
   // final original-grid group has newly inactive lanes.
   Value live =
       rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, p64, gVec);
+  if (fullTiles)
+    live = constant(RankedTensorType::get({lanes}, rewriter.getI1Type()), 1);
   // A nonempty launch guarantees group*F <= G-1 <= INT32_MAX.
   // Keep the lane range affine so normal strided memory lowering can recover
   // contiguous columns. Inactive lanes may wrap in ordinary integer ops (no
@@ -2208,6 +2273,16 @@ rewriteImpl(ModuleOp module, BatchRequest request,
                                       originalArgCount, request.semanticOnly,
                                       report)))
       return failure();
+    if (fullTiles) {
+      auto guard = llvm::json::parse(report.guardJSON);
+      if (!guard || !guard->getAsObject())
+        return failure();
+      int64_t extent = staticGridExtents(module).front();
+      (*guard->getAsObject())["full_grid_x"] = extent;
+      module->setAttr("ta.batch_tiles",
+                      rewriter.getI32IntegerAttr(extent / request.factor));
+      report.guardJSON = llvm::formatv("{0}", *guard).str();
+    }
     return report;
   }
   auto layoutResults = initialBatchLayoutResults(layouts);

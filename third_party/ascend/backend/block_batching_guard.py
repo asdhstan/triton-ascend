@@ -1006,6 +1006,8 @@ def check_guard(guard, arguments, grid, factor):
         grid = _grid(grid)
         if any(n == 0 for n in grid):
             return False, "EMPTY_GRID"
+        if "full_grid_x" in guard and tuple(grid) != (guard["full_grid_x"], 1, 1):
+            return False, "GRID_MISMATCH"
         _check_request(guard, arguments, grid, factor)
         if version == 1:
             ranges = _check_element_accesses(guard, arguments, grid)

@@ -2027,6 +2027,233 @@ TritonToLinalgPass::processLegalStrideOperations(ModuleOp moduleOp) {
   return success();
 }
 
+// Optional loop compression for repeated pairs. Batching itself does not
+// require any particular scalar expression, reduction axes or trip count.
+static bool matchReductionRounds(Block *block,
+                                 SmallVectorImpl<arith::DivFOp> &steps) {
+  for (auto div : block->getOps<arith::DivFOp>())
+    if (auto ty = dyn_cast<RankedTensorType>(div.getType());
+        ty && ty.getRank() == 3)
+      steps.push_back(div);
+  if (steps.size() < 6 || steps.size() % 2)
+    return false;
+  steps.erase(steps.begin());
+  for (size_t i = 1; i < steps.size(); ++i)
+    if (steps[i].getLhs() != steps[i - 1] ||
+        llvm::range_size(steps[i - 1].getResult().getUses()) != 2)
+      return false;
+  auto *start = steps.front()->getNextNode();
+  if (!isa_and_nonnull<linalg::ReduceOp>(start) ||
+      start->getOperand(0) != steps.front())
+    return false;
+  for (size_t i = 2; i + 2 < steps.size(); i += 2) {
+    IRMapping map;
+    auto mark = [&](Value a, Value b) { map.map(a, b); };
+    auto same = [&](Value a, Value b) { return map.lookupOrDefault(a) == b; };
+    mark(steps.front().getResult(), steps[i].getResult());
+    Operation *other = steps[i]->getNextNode();
+    for (auto *op = start; op != steps[2]->getNextNode();
+         op = op->getNextNode(), other = other->getNextNode()) {
+      if (other == steps[i + 2]->getNextNode() ||
+          !isa<linalg::ReduceOp, tensor::ExpandShapeOp, arith::AddFOp,
+               tensor::CollapseShapeOp, linalg::BroadcastOp, arith::DivFOp>(
+              op) ||
+          !llvm::equal(op->getOperands(), other->getOperands(), same) ||
+          !OperationEquivalence::isEquivalentTo(
+              op, other, [&](Value a, Value b) { return success(same(a, b)); },
+              mark, OperationEquivalence::IgnoreLocations))
+        return false;
+    }
+    if (other != steps[i + 2]->getNextNode())
+      return false;
+  }
+  return true;
+}
+// Reuse the final pair with the original reduction order. The first pair
+// may contain invariant fills inserted when lifting operands into the batch.
+static void foldRounds(ArrayRef<arith::DivFOp> steps) {
+  auto last = steps.back(), prev = steps[steps.size() - 3];
+  OpBuilder b(last->getBlock(), std::next(last->getIterator()));
+  auto loc = last.getLoc();
+  auto c = [&](int64_t n) { return b.create<arith::ConstantIndexOp>(loc, n); };
+  auto loop = b.create<scf::ForOp>(
+      loc, c(0), c(steps.size() / 2), c(1),
+      ValueRange{steps.front()->getResult(0)},
+      [&](OpBuilder &nested, Location where, Value, ValueRange iter) {
+        IRMapping map;
+        map.map(prev.getResult(), iter.front());
+        for (auto *op = prev->getNextNode(); op != last->getNextNode();
+             op = op->getNextNode())
+          nested.clone(*op, map);
+        nested.create<scf::YieldOp>(where, map.lookup(last.getResult()));
+      });
+  last.getResult().replaceAllUsesWith(loop.getResult(0));
+}
+// Move the independent program dimension across the entire reduction chain.
+// The boundary copies stay batch-major. Pad each row by a 32-byte block to
+// avoid mapping a strided transpose to the same UB banks on Ascend 950.
+static Value transposeTiles(OpBuilder &b, Value input, bool toLast) {
+  auto loc = input.getLoc();
+  SmallVector<ReassociationIndices> outer{{0}, {1, 2}}, inner{{0, 1}, {2}};
+  if (!toLast)
+    std::swap(outer, inner);
+  Value flat = b.create<tensor::CollapseShapeOp>(loc, input, outer);
+  auto ty = cast<RankedTensorType>(flat.getType());
+  int64_t m = ty.getDimSize(0), n = ty.getDimSize(1);
+  auto empty = [&](int64_t rows, int64_t cols) {
+    return b.create<tensor::EmptyOp>(loc, ArrayRef<int64_t>{rows, cols},
+                                     ty.getElementType());
+  };
+  SmallVector<OpFoldResult> zeros(2, b.getIndexAttr(0)),
+      ones(2, b.getIndexAttr(1));
+  auto sizes = [&](int64_t rows, int64_t cols) {
+    return SmallVector<OpFoldResult>{b.getIndexAttr(rows), b.getIndexAttr(cols)};
+  };
+  // Keep one extra row next to the reduction reshape. Its extent cannot
+  // split into whole matrix rows, so reshape propagation leaves the padded
+  // 2-D transpose intact. Only the original rectangle reaches the consumer.
+  flat = b.create<tensor::InsertSliceOp>(
+      loc, flat, empty(toLast ? m : m + 1, n + 8), zeros, sizes(m, n), ones);
+  if (!toLast)
+    flat = b.create<tensor::ExtractSliceOp>(loc, flat, zeros, sizes(m, n + 8),
+                                           ones);
+  flat = b.create<linalg::TransposeOp>(loc, flat, empty(n + 8, m),
+                                       ArrayRef<int64_t>{1, 0})
+             ->getResult(0);
+  if (toLast)
+    flat = b.create<tensor::ExtractSliceOp>(loc, flat, zeros, sizes(n + 1, m),
+                                           ones);
+  flat = b.create<tensor::ExtractSliceOp>(loc, flat, zeros, sizes(n, m), ones);
+  auto type = cast<RankedTensorType>(input.getType());
+  auto shape = llvm::to_vector(type.getShape());
+  std::rotate(shape.begin(), shape.begin() + (toLast ? 1 : 2), shape.end());
+  return b.create<tensor::ExpandShapeOp>(loc, type.clone(shape), flat, inner);
+}
+
+static void transposeBatchReductions(Block &block, int64_t bound) {
+  constexpr int64_t factor = 64;
+  constexpr unsigned gridRank = getMaxEnumValForProgramIDDim() + 1;
+  if (block.getNumArguments() < gridRank ||
+      block.getTerminator()->getNumOperands())
+    return;
+  Value pid = block.getArgument(block.getNumArguments() - gridRank);
+  if (!pid.getType().isInteger(32))
+    return;
+  using Store = bufferization::MaterializeInDestinationOp;
+  DenseSet<Value> chain;
+  SmallVector<Operation *> ops;
+  Value source;
+  auto tile = [&](Value v, int rank) {
+    auto ty = dyn_cast<RankedTensorType>(v.getType());
+    return ty && ty.hasStaticShape() && ty.getRank() == rank &&
+           ty.getDimSize(0) == factor && ty.getElementType().isF32() &&
+           !ty.getEncoding();
+  };
+  for (Operation &op : block) {
+    auto reduce = dyn_cast<linalg::ReduceOp>(op);
+    if (!source && reduce)
+      source = op.getOperand(0);
+    if (!reduce && !llvm::any_of(op.getOperands(),
+                                 [&](Value v) { return chain.contains(v); }))
+      continue;
+    if (auto store = dyn_cast<Store>(op)) {
+      if (!tile(store.getSource(), 3))
+        return;
+      ops.push_back(&op);
+      continue;
+    }
+    if (!isa<linalg::ReduceOp, linalg::BroadcastOp, arith::AddFOp,
+             arith::SubFOp, arith::MulFOp, arith::DivFOp, math::ExpOp,
+             tensor::ExpandShapeOp, tensor::CollapseShapeOp>(op) ||
+        op.getNumResults() != 1 ||
+        (!tile(op.getResult(0), 2) && !tile(op.getResult(0), 3)))
+      return;
+    if (isa<tensor::ExpandShapeOp>(op) && !tile(op.getOperand(0), 2))
+      return;
+    if (isa<tensor::CollapseShapeOp>(op) && !tile(op.getOperand(0), 3))
+      return;
+    for (Value v : op.getOperands())
+      if (!chain.contains(v) && v != source &&
+          !isa_and_nonnull<tensor::EmptyOp, linalg::FillOp>(v.getDefiningOp()))
+        return;
+    if (reduce && (reduce.getDimensions().size() != 1 ||
+                   !reduce.getDimensions()[0] || !tile(op.getOperand(0), 3)))
+      return;
+    if (auto bc = dyn_cast<linalg::BroadcastOp>(op))
+      if (bc.getDimensions().size() != 1 || !bc.getDimensions()[0])
+        return;
+    chain.insert(op.getResult(0));
+    ops.push_back(&op);
+  }
+  if (!source || ops.empty() || !isa<Store>(ops.back()))
+    return;
+  SmallVector<arith::DivFOp> rounds;
+  if (!matchReductionRounds(&block, rounds))
+    rounds.clear();
+  OpBuilder b(ops.front());
+  // Only the two non-batch dimensions participate in the reshape.
+  auto groups = getReassociationIndicesAttribute(b, {{0, 1}, {2}});
+  DenseMap<Value, Value> moved;
+  moved[source] = transposeTiles(b, source, true);
+  auto rotate = [](Value v) {
+    auto type = cast<RankedTensorType>(v.getType());
+    auto shape = llvm::to_vector(type.getShape());
+    std::rotate(shape.begin(), shape.begin() + 1, shape.end());
+    return type.clone(shape);
+  };
+  for (Operation *op : ops) {
+    b.setInsertionPoint(op);
+    auto loc = op->getLoc();
+    if (auto store = dyn_cast<Store>(op)) {
+      op->setOperand(0, transposeTiles(b, store.getSource(), false));
+      continue;
+    }
+    for (OpOperand &arg : op->getOpOperands()) {
+      Value v = arg.get();
+      if (chain.contains(v))
+        continue;
+      Value &init = moved[v];
+      if (!init) {
+        auto ty = rotate(v);
+        init =
+            b.create<tensor::EmptyOp>(loc, ty.getShape(), ty.getElementType());
+        if (auto fill = v.getDefiningOp<linalg::FillOp>())
+          init = b.create<linalg::FillOp>(loc, fill.getDpsInputs(),
+                                          ValueRange{init})
+                     .getResult(0);
+      }
+      arg.set(init);
+    }
+    auto type = rotate(op->getResult(0));
+    if (auto red = dyn_cast<linalg::ReduceOp>(op))
+      red.setDimensions({red.getDimensions()[0] - 1});
+    if (auto bc = dyn_cast<linalg::BroadcastOp>(op))
+      bc.setDimensions({bc.getDimensions()[0] - 1});
+    if (auto ex = dyn_cast<tensor::ExpandShapeOp>(op)) {
+      ex.setReassociationAttr(groups);
+      ex.setStaticOutputShape(type.getShape());
+    }
+    if (auto co = dyn_cast<tensor::CollapseShapeOp>(op))
+      co.setReassociationAttr(groups);
+    op->getResult(0).setType(type);
+  }
+  if (!rounds.empty())
+    foldRounds(rounds);
+
+  // Restore the source program boundary once per group. Keep the reduction
+  // region together in the downstream tiler, including the tile transposes.
+  auto *ret = block.getTerminator();
+  b.setInsertionPointToStart(&block);
+  auto loc = ret->getLoc();
+  auto end = b.create<arith::ConstantIntOp>(loc, bound, 32);
+  auto done = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, pid, end);
+  auto guard = b.create<scf::IfOp>(loc, done, true);
+  auto *body = guard.elseBlock();
+  body->getOperations().splice(body->begin(), block.getOperations(),
+                               std::next(guard->getIterator()),
+                               ret->getIterator());
+}
+
 void TritonToLinalgPass::runOnOperation() {
   if (failed(initializeTargetOptions())) {
     signalPassFailure();
@@ -2314,6 +2541,12 @@ LogicalResult TritonToLinalgPass::finalizeLoweredModule(ModuleOp moduleOp,
 
   optimizeDiscreteDeinterleavedLoads(moduleOp);
   specializeFullRowCopies(moduleOp);
+  if (auto batch = moduleOp->getAttrOfType<IntegerAttr>("ta.batch_tiles")) {
+    moduleOp->removeAttr("ta.batch_tiles");
+    for (auto f : moduleOp.getOps<func::FuncOp>())
+      if (f.getBody().hasOneBlock())
+        transposeBatchReductions(f.front(), batch.getInt());
+  }
 
   // Collapses call-site locations whose callee is an inlined Triton stdlib
   // helper (under site-packages) down to their caller (user-file) frame

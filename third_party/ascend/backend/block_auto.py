@@ -191,10 +191,16 @@ def _select_ttir(backend, frozen, options, env_vars, contract, scalar_arguments,
         extents = contract["grid"] if axis == -1 else [contract["grid"][axis]]
         plan = dict(candidates=[dict(axis=axis, factor=f) for f in (2, 4) if max(extents) >= f],
                     reason="VV_F2_F4_AUTOMATIC_AXIS")
+        # Probe one full vector only for a previously declined 1-D entry.
+        if (axis == -1 and arch.startswith("Ascend950") and list(extents[1:]) == [1, 1]
+                and extents[0] % 64 == 0 and extents[0] // 64 >= limit[2]):
+            plan["candidates"].append(dict(axis=axis, factor=64))
     cores = limit[1 if cv else 2]
     rows, prepared = [], {}
     for spec in [dict(axis=-1, factor=1), *plan["candidates"]]:
         requested_axis, factor = spec["axis"], spec["factor"]
+        if factor == 64 and not any(row.get("error") == "MULTI_BLOCK_ENTRY_BODY" for row in rows):
+            continue
         try:
             report = frontend(requested_axis, factor)
         except _NotApplicable as error:
@@ -303,7 +309,7 @@ def _compile_selected(backend, frozen, common, baseline_options, compile_variant
         identity = _variant_key(frozen, backend, backend.parse_options(values), env_vars)
         _remember_decline(_candidate_cache(identity), identity, _plan_decline_payload(decline))
     factor, axis = selection["factor"], selection["selected_axis"]
-    if type(factor) is not int or factor not in (1, 2, 4) or (factor > 1 and axis not in (0, 1, 2)):
+    if type(factor) is not int or factor not in (1, 2, 4, 64) or (factor > 1 and axis not in (0, 1, 2)):
         raise BatchCompileError("invalid TTIR selection", kind="ProtocolError", stage="select")
     # The frozen source exists to give the candidate a byte-identical reference,
     # and it carries a cache identity of its own. Without a candidate to compare
