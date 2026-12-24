@@ -548,7 +548,7 @@ struct UnsupportedCostOperation : std::runtime_error {
 };
 
 static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
-                         bool cv) {
+                         bool cv, double prefixTrips) {
   TtirWork work;
   DenseMap<mlir::Value, double> ready;
   DenseSet<Operation *> pipelinedLoops, pipelinedOps;
@@ -591,7 +591,11 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
       return WalkResult::skip();
     if (name == "tt.call" || name == "tt.dot_scaled" || name == "scf.while")
       throw UnsupportedCostOperation(name);
-    double iterations = ttirIterations(op, solver, work.boundedLoops);
+    // This schedule has exactly one loop, with a proven period. Counting
+    // max(upper) - min(lower) across different rows grossly overcounts it.
+    double iterations = prefixTrips && isa<scf::ForOp>(op->getParentOp())
+                            ? prefixTrips
+                            : ttirIterations(op, solver, work.boundedLoops);
     auto record = [&](double throughput, double latency) {
       double begin = 0;
       if (pipelinedLoops.contains(op->getParentOp())) {
@@ -691,6 +695,15 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
            std::ceil(std::log2(double(std::min<int64_t>(extent, lanes)))));
       double latency =
           combines * (steps * Rate{}.latency + std::max(0.0, groups - 1));
+      // With the program dimension innermost, one vector instruction
+      // combines an entire batch of independent rows, not one horizontal
+      // reduction per row. Keep the original reduction depth for latency.
+      if (name == "tt.reduce" && module->hasAttr("ta.batch_tiles") &&
+          input.getRank() == 3 && input.getDimSize(0) == lanes &&
+          axis.getInt()) {
+        throughput = combines * (groups / lanes) * (extent - 1);
+        latency = combines * (steps * Rate{}.latency + groups / lanes - 1);
+      }
       if (name == "tt.scan") {
         // A prefix scan retains every lane at every shuffle/combine step;
         // reduction shrinks the active domain and cannot share this cost.
@@ -705,6 +718,13 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
                                profile.localBandwidth);
       }
       record(throughput, latency);
+      return WalkResult::skip();
+    }
+    if (prefixTrips && (name == "tensor.empty" || name == "tensor.insert_slice")) {
+      // A packed write updates one row in local memory per iteration.
+      double copies = name == "tensor.empty" ? 0 : std::ceil(
+          double(ttirElements(op->getOperand(0).getType())) / lanes);
+      record(copies, copies);
       return WalkResult::skip();
     }
     if (name == "arith.constant" || name == "tt.splat" ||
@@ -873,6 +893,7 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
     check(cores > 0, "invalid target core count");
     A grid(array(contract, "grid"));
     bool preserve = flag(input, "preserve_grid");
+    bool prefix = input.getBoolean("prefix_tiles").value_or(false);
     if (factor > 1 && !preserve) {
       check(axis >= 0 && axis < 3, "invalid TTIR merge axis");
       grid[axis] = (integer(grid[axis]) - 1) / factor + 1;
@@ -886,7 +907,40 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
           "unsupported automatic selection target");
     Profile profile(cv);
     auto specialized = specializeTtir(module, input);
-    TtirWork work = ttirWork(*specialized, profile, grid, cv);
+    // The aligned prefix length cycles through 1..16. Paired rows share
+    // the odd lengths 1,3,...,15 and the extra iteration is explicit in IR.
+    double trips = prefix ? (factor == 4 ? 8.0 : 8.5) : 0;
+    TtirWork work = ttirWork(*specialized, profile, grid, cv, trips);
+    double activeFraction = 1;
+    if (prefix) {
+      // Charge vector work for the busiest cyclic assignment. Only the
+      // per-core work changes; traffic is still counted at the mean.
+      int period = factor == 1 ? 16 : (factor == 2 ? 128 : 64);
+      double peak = 0;
+      for (int start = 0; start < std::min<int64_t>(cores, period); ++start) {
+        int pos = start, count = 0, sum = 0;
+        do {
+          sum += 1 + (factor == 1 ? pos : (pos / 8) * (factor == 4 ? 2 : 1));
+          ++count;
+          pos = (pos + cores) % period;
+        } while (pos != start);
+        peak = std::max(peak, double(sum) / count);
+      }
+      if (peak > trips) {
+        // The DMA share is per active core. Use the busiest core for
+        // dispatch and computation, but keep the actual mean GM traffic.
+        auto busiest = ttirWork(*specialized, profile, grid, cv, peak);
+        double bytes = busiest.readBytes + busiest.writeBytes;
+        if (bytes > 0)
+          activeFraction = (work.readBytes + work.writeBytes) / bytes;
+        busiest.readBytes = work.readBytes;
+        busiest.writeBytes = work.writeBytes;
+        work = busiest;
+      }
+      output["active_fraction"] = activeFraction;
+      output["prefix_mean_trips"] = trips;
+      output["prefix_peak_trips"] = peak;
+    }
     auto live = mlir::triton::cfg::estimatePeakLiveBytes(*specialized);
     // TTIR tensor liveness is a pressure estimate, never an actual UB proof.
     double pressure =
@@ -910,7 +964,7 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
       // Per-core compute, request startup and SIMT work still take full waves.
       double bandwidth =
           std::min(profile.globalBandwidth,
-                   std::min(blocks, cores) * profile.localBandwidth);
+                   std::min(blocks, cores) * activeFraction * profile.localBandwidth);
       score = blocks * (work.readBytes + work.writeBytes) / bandwidth +
               waves * (32 * (work.loads + work.stores) + compute + work.scalar);
     }

@@ -121,6 +121,11 @@ def vv_computation_refusal(report):
             or report.get("lane_width", 1) <= 1):
         return None
     computation = report.get("computation", {})
+    if report.get("vv_lowering") == "prefix_tiles_v1":
+        if (computation != {"domain": "independent_prefix_rows", "axis": 1}
+                or "prefix_length" not in report.get("guard", {}) or not report["operations"].get("tt.reduce")):
+            return "VV_COMPUTATION_DOMAIN_NOT_PROVEN"
+        return None
     schedule = "sequential_iterations" if report.get("vv_lowering") == "sequential_iterations_v1" else "program_lanes"
     if (computation.get("version") != 2 or computation.get("scope") != "normalized_original_program"
             or computation.get("stage") != "semantic_ttir_before_memory_views"
@@ -212,6 +217,14 @@ def memory_compile_options(metadata, compiler_path, supports_inlining):
 def validate_vv_loop_contract(metadata):
     report = metadata.get('block_batching', {})
     guard = report.get('guard', {})
+    if report.get("vv_lowering") == "prefix_tiles_v1":
+        transforms = (metadata.get("program_grid_transforms") or {}).get("transforms", ())
+        expected = [(guard["axis"], guard["factor"])]
+        if ((metadata.get("program_grid_transforms") or {}).get("version") != 3
+                or [(x["axis"], x["factor"]) for x in transforms] != expected
+                or any(x["kind"] != "ceil_div" for x in transforms) or "prefix_length" not in guard):
+            raise BatchCompileError("VV_PREFIX_GRID_MISMATCH", kind="InvalidArtifact", stage="validate")
+        return False
     grouped = report.get('vv_lowering') == 'sequential_iterations_v1'
     if not grouped and 'loop_schedule' not in guard:
         return False

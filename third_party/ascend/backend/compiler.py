@@ -434,6 +434,10 @@ def make_ttir(mod, metadata, opt):
             _builder = ascend.ir.ascendnpu_ir_builder(mod.context, opt.target_arch)
             _extents = ", ".join(f"{extent} : i32" for extent in opt.block_batching_grid)
             mod.set_attr("hacc.block_batching_grid", _builder.parse_attr(f"[{_extents}]"))
+        if (opt.target_arch.startswith("Ascend950") and opt.compile_mode == "simd_simt_template"
+                and opt.block_batching_layout == "auto"):
+            builder = ascend.ir.ascendnpu_ir_builder(mod.context, opt.target_arch)
+            mod.set_attr("ta.enable_program_layouts", builder.parse_attr("true"))
         batch_source = str(mod)
         from .block_batching_report import _has_dot
         cv = _has_dot(mod)
@@ -447,6 +451,7 @@ def make_ttir(mod, metadata, opt):
         _remove_attr = getattr(ascend.ir, "remove_attr", None)
         if _remove_attr is not None:
             _remove_attr(mod, "hacc.block_batching_grid")
+            _remove_attr(mod, "ta.enable_program_layouts")
         if report.get("implementation_version") != opt.block_batching_implementation:
             raise BatchCompileError("REWRITER_IMPLEMENTATION_MISMATCH", stage="ttir")
         if report.get("lane_width") != opt.block_batching_factor and report["compile_status"] == "REWRITTEN":

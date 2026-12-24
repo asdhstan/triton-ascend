@@ -8,6 +8,7 @@ import pytest
 from copy import deepcopy
 from triton._C.libtriton import ascend, ir
 from triton.backends.ascend.block_batching_report import vv_computation_refusal
+from block_batching_test_utils import guard_module
 from block_batching_test_utils import parse, pointwise, tiled_scan_ir, reduction_ir, report_module as reports, assign_npu  # noqa: F401 - pytest fixtures
 from types import SimpleNamespace
 from triton.backends.ascend import block_batching_report as lowering_reports
@@ -297,6 +298,173 @@ def tile_reduction_ir(form):
         body += reduce('last', value, '4', 0, 'f32')
         body += '    %out = tt.splat %last : f32 -> tensor<4x4xf32>\n'
     return source[:begin] + body + source[end:]
+
+
+def _prefix_module():
+    path = Path(__file__).parents[1] / 'Conversion/General/BlockBatching/prefix-tiles.mlir'
+    return path.read_text().replace('512', '256').replace('4096', '2048')
+
+
+@pytest.mark.parametrize('factor,axis', [(2, 1), (4, -1)])
+def test_prefix_guard_revalidates_each_launch(tmp_path, factor, axis):
+    text = _prefix_module().replace('@triangular_scores', '@independent_rows')
+    # Change the ABI order, keeping the def-use chains intact.
+    text = text.replace('%arg0: !tt.ptr<bf16>, %arg1:', '%arg1: !tt.ptr<bf16>, %arg0:')
+    module, report = rewrite(tmp_path, text, factor=factor, axis=axis)
+    assert module.verify() and report['compile_status'] == 'REWRITTEN'
+    spec = json.loads(report['guard_json'])
+    spec['axis'] = report['selected_axis']
+    report['guard'] = spec
+    assert vv_computation_refusal(report) is None
+    guard = guard_module.RuntimeGuard(spec, factor)
+    args = [(i+1) << 30 for i in range(6)] + [0.25, 2, 1024]
+    grid = (2048, 2, 1)
+    assert guard(args, grid) == (True, 'PROVEN_AT_RUNTIME')
+    for bad in (0, -1, 127, 384, 2049):
+        assert guard(args[:-1] + [bad], grid) == (False, 'PREFIX_GRID_MISMATCH')
+    assert not guard(args, (2048, 1, 1))[0]
+    assert not guard(args, (2048, 2, 2))[0]
+    args[4] = args[1] + 64
+    assert guard(args, grid) == (False, 'WRITE_ALIAS')
+    args[4] = 5 << 30
+    assert guard(args, grid)[0]
+
+
+@pytest.mark.parametrize('factor,axis', [(2, 1), (4, -1)])
+def test_prefix_widens_independent_domains_not_a_fixed_formula(tmp_path, factor, axis):
+    text = _prefix_module()
+    # Remove one input, reduction and output. Keep the history reads,
+    # permute the current-row reads and change the pointwise expression.
+    for begin, end in (('%62 =', '%65 ='), ('%103 =', '%109 ='), ('%114 =', '\n    }')):
+        text = text[:text.index(begin)] + text[text.index(end, text.index(begin)):]
+    a, b, c = [text.index(f'%{j} =') for j in (57, 59, 61)]
+    text = text[:a] + text[b:c] + text[a:b] + text[c:]
+    text = text.replace('arith.subf %61, %95', 'arith.addf %95, %61')
+    text = text.replace('arith.addi %15, %26', 'arith.addi %26, %15')
+    module, report = rewrite(tmp_path, text, factor=factor, axis=axis)
+    assert module.verify() and report['compile_status'] == 'REWRITTEN'
+    assert [report['operations'][op] for op in ('tt.load', 'tt.reduce', 'tt.store')] == [5, 1, 1]
+    spec = json.loads(report['guard_json'])
+    spec['axis'] = report['selected_axis']
+    assert len(spec['accesses']) == 4
+    guard = guard_module.RuntimeGuard(spec, factor)
+    args = [(i + 1) << 30 for i in range(6)] + [0.25, 2, 1024]
+    assert guard(args, (2048, 2, 1))[0]
+    args[4] = args[0]
+    assert guard(args, (2048, 2, 1)) == (False, 'WRITE_ALIAS')
+
+
+@pytest.mark.parametrize('old,new', [
+    ('tt.addptr %arg4,', 'tt.addptr %arg0,'),
+    ('arith.cmpi sge, %7', 'arith.cmpi sgt, %7'),
+    ('arith.divsi %10, %c16_i64', 'arith.divsi %10, %c128_i64'),
+    ('arith.remsi %arg9, %c128_i64', 'arith.remsi %arg9, %c16_i64'),
+    ('tt.addptr %arg1, %82', 'tt.addptr %arg1, %27'),
+    ('tt.load %87, %56', 'tt.load %87, %54'),
+    ('tt.addptr %arg1, %27', 'tt.addptr %arg0, %27'),
+    ('arith.addi %73, %110', 'arith.addi %78, %110'),
+    ('2048 : i32, 2 : i32', '2047 : i32, 2 : i32'),
+    ('ta.enable_program_layouts = true, ', ''),
+])
+def test_prefix_rejection_is_transactional(tmp_path, old, new):
+    text = _prefix_module()
+    assert old in text
+    module = parse(tmp_path, text.replace(old, new))
+    initial = str(module)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 4, -1)
+    assert report['compile_status'] == 'REJECTED'
+    assert str(module) == initial
+
+
+def _guarded_tile(width=8, reductions=6):
+    path = Path(__file__).parents[1] / 'Conversion/General/BlockBatching/vv-lanes.mlir'
+    text = path.read_text().split('//--- tile.mlir\n')[1].split('//---')[0]
+    if reductions < 6:
+        store = text[text.index('    tt.store'):]
+        text = text[:text.index(f'    %r{reductions} =')] + store.replace('%v6', f'%v{reductions}')
+    return (text.replace('8x', f'{width}x').replace('end = 8 ', f'end = {width} ').replace(
+        'dense<8>', f'dense<{width}>').replace('constant 64 :', f'constant {width * width} :'))
+
+
+@pytest.mark.parametrize('width, reductions', [(2, 4), (8, 6), (16, 4)])
+def test_full_tile_grid_and_alias_guard(tmp_path, width, reductions):
+    module, report = rewrite(tmp_path, _guarded_tile(width, reductions), factor=64, axis=-1)
+    assert report['compile_status'] == 'REWRITTEN', report
+    assert module.verify() and report['selected_axis'] == 0
+    spec = json.loads(report['guard_json'])
+    assert spec['full_grid_x'] == 3584
+    guard = guard_module.RuntimeGuard(spec, 64)
+    # Adjacent allocations are legal. Moving the output back by one float is not.
+    end = 4096 + 3584 * width * width * 4
+    args, grid = [4096, end], (3584, 1, 1)
+    assert guard(args, grid) == (True, 'PROVEN_AT_RUNTIME')
+    assert guard([4096, end - 4], grid) == (False, 'WRITE_ALIAS')
+    for changed in [(3583, 1, 1), (3585, 1, 1), (3584, 2, 1), (3584, 1, 2)]:
+        assert guard(args, changed) == (False, 'GRID_MISMATCH')
+    assert guard(args, (0, 1, 1)) == (False, 'EMPTY_GRID')
+    assert guard(args, grid) == (True, 'PROVEN_AT_RUNTIME')
+
+
+@pytest.mark.parametrize('stride', [0, 63])
+def test_full_tile_guard_rejects_overlapping_program_writes(tmp_path, stride):
+    # Disjoint buffers alone do not prove that the 8x8 output tiles are disjoint.
+    text = _guarded_tile().replace('constant 64 :', f'constant {stride} :')
+    _, report = rewrite(tmp_path, text, factor=64, axis=-1)
+    assert report['compile_status'] == 'REWRITTEN', report
+    guard = guard_module.RuntimeGuard(json.loads(report['guard_json']), 64)
+    assert guard([4096, 1 << 20], (3584, 1, 1)) == (False, 'OVERLAPPING_BLOCK_WRITES')
+
+
+def _full_tile_refusals():
+    text = _guarded_tile()
+    head, chain = text.split('    %r0 =')
+    one_axis = chain.replace('axis = 0', 'axis = 1').replace('1x8xf32', '8x1xf32')
+    exit_store = text.replace('^exit:', '^exit:\n    tt.store %y, %zero : !tt.ptr<f32>')
+    yield pytest.param(text.replace('3584', '3583'), id='partial-group')
+    yield pytest.param(text.replace('[3584, 1, 1]', '[3584, 2, 1]'), id='grid-y')
+    yield pytest.param(text.replace('constant 3584', 'constant 3583'), id='wrong-bound')
+    yield pytest.param(text.replace('get_program_id x', 'get_program_id y'), id='wrong-pid')
+    yield pytest.param(text.replace('cmpi sge', 'cmpi sgt'), id='wrong-predicate')
+    yield pytest.param(exit_store.replace('%n =', '%zero = arith.constant 0.0 : f32\n    %n ='), id='nonempty-exit')
+    yield pytest.param(head + '    %r0 =' + one_axis, id='single-axis')
+    yield pytest.param(_guarded_tile(reductions=3), id='three-reductions')
+    yield pytest.param(_guarded_tile(width=1), id='singleton')
+    yield pytest.param(_guarded_tile(width=32), id='oversized')
+    yield pytest.param(text.replace('f32', 'f16'), id='fp16')
+
+
+def _assert_tile_refused(tmp_path, source, factor=64, axis=-1, reason='MULTI_BLOCK_ENTRY_BODY'):
+    module = parse(tmp_path, source)
+    assert module.verify()
+    before = str(module)
+    report = ascend.passes.ttir.rewrite_block_batching(module, factor, axis)
+    assert report['compile_status'] == 'REJECTED' and report['reason'] == reason
+    assert module.verify() and str(module) == before
+
+
+@pytest.mark.parametrize('source', list(_full_tile_refusals()))
+def test_full_tile_rejection_preserves_ir(tmp_path, source):
+    _assert_tile_refused(tmp_path, source)
+
+
+def test_manual_full_tile_uses_exact_runtime_bound(tmp_path):
+    text = _guarded_tile().replace('hacc.block_batching_grid = [3584, 1, 1]', 'ta.enable_program_layouts = true')
+    module, report = rewrite(tmp_path, text, 64, 0)
+    assert module.verify() and report['compile_status'] == 'REWRITTEN'
+    guard = guard_module.RuntimeGuard(json.loads(report['guard_json']), 64)
+    args = [4096, 4096 + 3584 * 8 * 8 * 4]
+    assert guard(args, (3584, 1, 1))[0]
+    assert guard(args, (3583, 1, 1)) == (False, 'GRID_MISMATCH')
+    assert guard(args, (3584, 2, 1)) == (False, 'GRID_MISMATCH')
+    _assert_tile_refused(tmp_path, text, axis=1)
+
+
+def test_full_tile_requires_unmapped_automatic_axis_and_full_factor(tmp_path):
+    text = _guarded_tile()
+    _assert_tile_refused(tmp_path, text, axis=0)
+    _assert_tile_refused(tmp_path, text, factor=32)
+    marked = text.replace('attributes {', 'attributes {ta.batch_tiles = 56 : i32, ')
+    _assert_tile_refused(tmp_path, marked, reason='ALREADY_MAPPED')
 
 
 @pytest.mark.parametrize('form', ['direct', 'elementwise', 'singleton', 'transpose', 'loop', 'branch'])

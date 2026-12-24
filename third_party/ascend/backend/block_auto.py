@@ -191,10 +191,17 @@ def _select_ttir(backend, frozen, options, env_vars, contract, scalar_arguments,
         extents = contract["grid"] if axis == -1 else [contract["grid"][axis]]
         plan = dict(candidates=[dict(axis=axis, factor=f) for f in (2, 4) if max(extents) >= f],
                     reason="VV_F2_F4_AUTOMATIC_AXIS")
+        # Probe one full vector only for a previously declined 1-D entry.
+        if (axis == -1 and arch.startswith("Ascend950") and list(extents[1:]) == [1, 1]
+                and extents[0] % 64 == 0 and extents[0] // 64 >= limit[2]):
+            plan["candidates"].append(dict(axis=axis, factor=64))
     cores = limit[1 if cv else 2]
     rows, prepared = [], {}
+    prefix = False
     for spec in [dict(axis=-1, factor=1), *plan["candidates"]]:
         requested_axis, factor = spec["axis"], spec["factor"]
+        if factor == 64 and not any(row.get("error") == "MULTI_BLOCK_ENTRY_BODY" for row in rows):
+            continue
         try:
             report = frontend(requested_axis, factor)
         except _NotApplicable as error:
@@ -211,8 +218,22 @@ def _select_ttir(backend, frozen, options, env_vars, contract, scalar_arguments,
         config = dict(contract=contract, scalar_arguments=scalar_arguments, factor=factor, axis=selected_axis, cv=cv,
                       arch=arch, cores=cores, merge_kind=merge_kind,
                       preserve_grid=report.get("vv_lowering") == "sequential_iterations_v1")
+        if report.get("vv_lowering") == "prefix_tiles_v1":
+            # Only a proven prefix schedule can refine the baseline loop bound.
+            config["prefix_tiles"] = True
+            if not prefix:
+                prefix = True
+                base = dict(config, factor=1, axis=-1, merge_kind="unmerged")
+                rows[0].update(json.loads(ascend.score_block_ttir(frontends[-1, 1][0], json.dumps(base))))
         row = json.loads(ascend.score_block_ttir(module, json.dumps(config, allow_nan=False)))
         row.update(cv=cv, merge_kind=merge_kind, requested_axis=requested_axis)
+        if config.get("prefix_tiles"):
+            row["execution_plan"] = dict(axes=[[1, 2]] + ([[0, 2]] if factor == 4 else []),
+                                         schedule="interleave_prefix", shared_history=factor == 4,
+                                         fingerprint=report["guard"]["plan_fingerprint"])
+        elif "full_grid_x" in report.get("guard", {}):
+            row["execution_plan"] = dict(axes=[[0, factor]], schedule="independent_tiles",
+                                         vector_axis="program", fingerprint=report["guard"]["plan_fingerprint"])
         rows.append(row)
         prepared["unmerged" if factor == 1 else f"a{selected_axis}_f{factor}"] = module, metadata
     selection = _native("rank_ttir", contract, candidates=rows, arch=arch)
@@ -303,7 +324,7 @@ def _compile_selected(backend, frozen, common, baseline_options, compile_variant
         identity = _variant_key(frozen, backend, backend.parse_options(values), env_vars)
         _remember_decline(_candidate_cache(identity), identity, _plan_decline_payload(decline))
     factor, axis = selection["factor"], selection["selected_axis"]
-    if type(factor) is not int or factor not in (1, 2, 4) or (factor > 1 and axis not in (0, 1, 2)):
+    if type(factor) is not int or factor not in (1, 2, 4, 64) or (factor > 1 and axis not in (0, 1, 2)):
         raise BatchCompileError("invalid TTIR selection", kind="ProtocolError", stage="select")
     # The frozen source exists to give the candidate a byte-identical reference,
     # and it carries a cache identity of its own. Without a candidate to compare
@@ -341,6 +362,22 @@ def _compile_selected(backend, frozen, common, baseline_options, compile_variant
             declines.append(rejection)
             selection["reason"] = "BASELINE_AFTER_CANDIDATE_REJECTION"
             factor = 1
+            # Retry only a proven, already ranked single-axis alternative.
+            # Never change an explicit request or retry an ordinary VV/CV plan.
+            if row.get("execution_plan", {}).get("axes") == [[1, 2], [0, 2]]:
+                order = selection["ranked_candidates"]
+                next_key = order[1] if len(order) > 1 else None
+                alt = selection["candidates"].get(next_key, {})
+                if (alt.get("execution_plan", {}).get("axes") == [[1, 2]]
+                        and alt["requested_axis"] == -1 and alt["factor"] == 2 and alt["axis"] == 1):
+                    retry = CandidateCompiler(backend, frozen, env_vars).compile(
+                        baseline, dict(values, block_batching_factor=2), batching.BatchRequest(2, -1),
+                        positions, allow_layout_retry=False)
+                    if retry.candidate is not None:
+                        result, factor = retry, 2
+                        selection.update(selected_axis=1, selected_key=next_key, reason="NEXT_RANKED_LAYOUT")
+                    else:
+                        declines.append(dict(key=next_key, reason=retry.block_batching["reason"]))
         else:
             result = candidate
     if result is None:

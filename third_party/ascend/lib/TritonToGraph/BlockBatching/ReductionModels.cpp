@@ -31,7 +31,7 @@ bool hasBatchIndependentScanDomain(RankedTensorType source, int64_t axis,
   return true;
 }
 
-BatchResult<bool> BatchAnalyzer::analyzeAggregation() {
+BatchResult<bool> BatchAnalyzer::analyzeAggregation(bool independentTiles) {
   using Result = BatchResult<bool>;
   // A row reduction produces one independent value per surviving row. Track
   // those coordinates through existing shape/elementwise and SCF operations.
@@ -122,7 +122,8 @@ BatchResult<bool> BatchAnalyzer::analyzeAggregation() {
           return reject("VV_AGGREGATION_DOMAIN_NOT_PROVEN");
         if (axis >= inputRows.size())
           return inconsistent();
-        if (inputRows.test(axis) && shape(value)[axis] != 1)
+        if (!independentTiles && inputRows.test(axis) &&
+            shape(value)[axis] != 1)
           return reject("VV_MULTI_AXIS_REDUCTION_NOT_SUPPORTED");
         llvm::SmallBitVector outputRows(inputRows.size() - 1);
         bool outputUnknown = false;

@@ -989,6 +989,25 @@ def _check_byte_accesses(guard, arguments, grid):
     return ranges
 
 
+def _prefix_ranges(guard, arguments, grid, factor):
+    length = integer(arguments[guard["prefix_length"]])
+    if (factor not in (2, 4) or guard["axis"] != (1 if factor == 2 else 0)
+            or grid[1:] != (2, 1) or length <= 0 or length % 128 or grid[0] % length):
+        raise GuardFailure("PREFIX_GRID_MISMATCH")
+    accesses = guard["accesses"]
+    writes = [a["write"] for a in accesses]
+    if not all(type(w) is bool for w in writes) or not any(writes) or all(writes):
+        raise GuardFailure("INVALID_PREFIX_PLAN")
+    ranges = []
+    for access in accesses:
+        start = _pointer(arguments[access["root"]])
+        size = integer(access["row_bytes"]) * grid[0]
+        if start <= 0 or size <= 0 or start + size > (1 << 64):
+            raise GuardFailure("INVALID_PREFIX_RANGE")
+        ranges.append((start, start + size, access["write"]))
+    return ranges
+
+
 def check_guard(guard, arguments, grid, factor):
     """Prove a schema 1/2/3 plan without changing arguments or device state."""
     try:
@@ -1006,8 +1025,12 @@ def check_guard(guard, arguments, grid, factor):
         grid = _grid(grid)
         if any(n == 0 for n in grid):
             return False, "EMPTY_GRID"
+        if "full_grid_x" in guard and tuple(grid) != (guard["full_grid_x"], 1, 1):
+            return False, "GRID_MISMATCH"
         _check_request(guard, arguments, grid, factor)
-        if version == 1:
+        if version == 3 and "prefix_length" in guard:
+            ranges = _prefix_ranges(guard, arguments, grid, factor)
+        elif version == 1:
             ranges = _check_element_accesses(guard, arguments, grid)
         else:
             ranges = _check_byte_accesses(guard, arguments, grid)
@@ -1064,6 +1087,8 @@ class RuntimeGuard:
         specification = deepcopy(guard)
         self._roots = frozenset(access["root"] for access in specification["accesses"])
         dependencies = set(self._roots)
+        if "prefix_length" in specification:
+            dependencies.add(specification["prefix_length"])
 
         def visit(node):
             if not isinstance(node, list):
