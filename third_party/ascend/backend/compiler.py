@@ -435,7 +435,8 @@ def make_ttir(mod, metadata, opt):
             _extents = ", ".join(f"{extent} : i32" for extent in opt.block_batching_grid)
             mod.set_attr("hacc.block_batching_grid", _builder.parse_attr(f"[{_extents}]"))
         if (opt.target_arch.startswith("Ascend950") and opt.compile_mode == "simd_simt_template"
-                and opt.block_batching_layout == "auto"):
+                and opt.block_batching_layout == "auto"
+                and (opt.block_batching_factor != 4 or opt.block_auto_contract)):
             builder = ascend.ir.ascendnpu_ir_builder(mod.context, opt.target_arch)
             mod.set_attr("ta.enable_program_layouts", builder.parse_attr("true"))
         batch_source = str(mod)

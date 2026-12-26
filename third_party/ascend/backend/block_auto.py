@@ -139,6 +139,20 @@ def _has_grouped_scalar_stores(report):
     return False
 
 
+def _candidate_options(options, contract, axis, factor):
+    # Fixed F4 can have the same grid. Only the joint-axis probe needs
+    # automatic provenance in its cache key, never the argument values.
+    grid = tuple(contract["grid"])
+    joint = factor == 4 and axis == -1 and sum(n > 1 for n in grid) > 1
+    return dict(options, block_batching_factor=factor, block_batching_axis=axis,
+                block_batching_grid=grid if factor > 1 else None,
+                block_auto_contract=json.dumps(dict(grid=grid)) if joint else None)
+
+
+def _grid_dependent(decline):
+    return decline.get("analysis", {}).get("computation", {}).get("grid_dependent", False)
+
+
 def _select_ttir(backend, frozen, options, env_vars, contract, scalar_arguments, output):
     """Child-only frontend work. Retain the winner's exact TTIR for compilation."""
     from triton import knobs
@@ -157,9 +171,7 @@ def _select_ttir(backend, frozen, options, env_vars, contract, scalar_arguments,
         if identity in declines:
             raise _NotApplicable(declines[identity]["reason"])
         if identity not in frontends:
-            values = dict(options, block_batching_factor=factor, block_batching_axis=axis)
-            if factor > 1:
-                values["block_batching_grid"] = tuple(contract["grid"])
+            values = _candidate_options(options, contract, axis, factor)
             opts = backend.parse_options(values)
             variant = _variant_key(frozen, backend, opts, env_vars)
             cache = _candidate_cache(variant) if factor > 1 else None
@@ -200,7 +212,7 @@ def _select_ttir(backend, frozen, options, env_vars, contract, scalar_arguments,
     prefix = False
     for spec in [dict(axis=-1, factor=1), *plan["candidates"]]:
         requested_axis, factor = spec["axis"], spec["factor"]
-        if factor == 64 and not any(row.get("error") == "MULTI_BLOCK_ENTRY_BODY" for row in rows):
+        if factor == 64 and not _grid_dependent(declines.get((-1, 2), {})):
             continue
         try:
             report = frontend(requested_axis, factor)
@@ -319,8 +331,7 @@ def _compile_selected(backend, frozen, common, baseline_options, compile_variant
         # A selection-only refusal has no per-variant cache entry.
         if decline.get("reason") not in _CACHEABLE_DECLINES:
             continue
-        values = dict(common, block_batching_factor=decline["factor"], block_batching_axis=decline["axis"],
-                      block_batching_grid=tuple(contract["grid"]))
+        values = _candidate_options(common, contract, decline["axis"], decline["factor"])
         identity = _variant_key(frozen, backend, backend.parse_options(values), env_vars)
         _remember_decline(_candidate_cache(identity), identity, _plan_decline_payload(decline))
     factor, axis = selection["factor"], selection["selected_axis"]
@@ -342,8 +353,7 @@ def _compile_selected(backend, frozen, common, baseline_options, compile_variant
                 or selection["selected_key"] != key or row["factor"] != factor or row["axis"] != axis
                 or not any(p["axis"] == requested_axis and p["factor"] == factor for p in plan["candidates"])):
             raise BatchCompileError("selection differs from candidate plan", kind="ProtocolError", stage="select")
-        values = dict(common, block_batching_factor=factor, block_batching_axis=requested_axis,
-                      block_batching_grid=tuple(contract["grid"]))
+        values = _candidate_options(common, contract, requested_axis, factor)
         request = batching.BatchRequest(factor, requested_axis)
         compiler = CandidateCompiler(backend, frozen, env_vars, prepared=dict(prepared, path=str(output)))
         candidate = None
@@ -371,7 +381,7 @@ def _compile_selected(backend, frozen, common, baseline_options, compile_variant
                 if (alt.get("execution_plan", {}).get("axes") == [[1, 2]]
                         and alt["requested_axis"] == -1 and alt["factor"] == 2 and alt["axis"] == 1):
                     retry = CandidateCompiler(backend, frozen, env_vars).compile(
-                        baseline, dict(values, block_batching_factor=2), batching.BatchRequest(2, -1),
+                        baseline, _candidate_options(common, contract, -1, 2), batching.BatchRequest(2, -1),
                         positions, allow_layout_retry=False)
                     if retry.candidate is not None:
                         result, factor = retry, 2
@@ -388,7 +398,9 @@ def _compile_selected(backend, frozen, common, baseline_options, compile_variant
     selection.pop("factor")
     result.block_auto_selection = dict(selection, selected_factor=factor, candidate_plan=plan,
                                        compile_rejections=declines)
-    if any(row.get("cv") for row in selection["candidates"].values()):
+    # A rejected grid must not pin later, eligible launches to F1.
+    if (any(row.get("cv") or row.get("execution_plan") for row in selection["candidates"].values())
+            or any(map(_grid_dependent, plan.get("declines", ())))):
         result.block_auto_cache_grid = tuple(contract["grid"])
     if "block_auto_data_arguments" in vars(frozen):
         result.block_auto_data_arguments = frozen.block_auto_data_arguments

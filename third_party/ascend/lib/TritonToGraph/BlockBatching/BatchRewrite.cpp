@@ -690,11 +690,9 @@ SmallVector<int64_t, 3> staticGridExtents(ModuleOp module) {
 // Only remove the source tail when the runtime contract covers exactly
 // the active one-dimensional domain. Keep all ordinary effect checks.
 static bool foldFullProgramGuard(triton::FuncOp f, int64_t factor,
-                                 bool allowDynamicGrid, int64_t &extent) {
-  auto grid = staticGridExtents(f->getParentOfType<ModuleOp>());
-  if ((grid.empty() && !allowDynamicGrid) ||
-      (!grid.empty() && (grid[1] != 1 || grid[2] != 1)) ||
-      f.getBody().getBlocks().size() != 3)
+                                 ArrayRef<int64_t> grid, int64_t &extent) {
+  constexpr int64_t lanes = 64;
+  if (f.getBody().getBlocks().size() != 3)
     return false;
   auto &entry = f.getBody().front();
   auto branch = dyn_cast<cf::CondBranchOp>(entry.getTerminator());
@@ -710,11 +708,9 @@ static bool foldFullProgramGuard(triton::FuncOp f, int64_t factor,
       !isa<triton::ReturnOp>(body->getTerminator()) || !cmp ||
       cmp.getPredicate() != arith::CmpIPredicate::sge || !cmp->hasOneUse() ||
       !matchPattern(cmp.getRhs(), m_ConstantInt(&bound)) ||
-      !bound.isSignedIntN(32) || bound.getSExtValue() < factor ||
-      bound.getSExtValue() % factor ||
-      (!grid.empty() && bound.getSExtValue() != grid.front()))
+      !bound.isSignedIntN(32) || bound.getSExtValue() < lanes ||
+      bound.getSExtValue() % lanes)
     return false;
-  extent = bound.getSExtValue();
   auto pid = cmp.getLhs().getDefiningOp<triton::GetProgramIdOp>();
   if (!pid || static_cast<int>(pid.getAxis()) != 0)
     return false;
@@ -726,9 +722,9 @@ static bool foldFullProgramGuard(triton::FuncOp f, int64_t factor,
         return op.getNumRegions() && !isa<triton::ReduceOp>(op);
       }))
     return false;
-  unsigned axes = 0;
-
+  unsigned axes = 0, reductions = 0;
   for (auto reduce : body->getOps<triton::ReduceOp>()) {
+    ++reductions;
     auto type = dyn_cast<RankedTensorType>(reduce.getOperand(0).getType());
     if (!type || !type.hasStaticShape() || type.getRank() != 2 ||
         !type.getElementType().isF32() || type.getNumElements() > 256 ||
@@ -737,7 +733,12 @@ static bool foldFullProgramGuard(triton::FuncOp f, int64_t factor,
       return false;
     axes |= 1u << reduce.getAxis();
   }
-  if (axes != 3)
+  if (axes != 3 || reductions < 4)
+    return false;
+  // Probe on F2, but erase the guard only for full F64 groups.
+  extent = bound.getSExtValue();
+  if (factor != lanes ||
+      (!grid.empty() && grid != ArrayRef<int64_t>{extent, 1, 1}))
     return false;
   branch.erase();
   cmp.erase();
@@ -904,15 +905,17 @@ rewriteImpl(ModuleOp module, BatchRequest request,
   // A joint two-axis plan is only legal in automatic mode. A fixed
   // request can only widen its selected axis, never add a second one.
   auto grid = staticGridExtents(module);
+  auto enabled = module->getAttrOfType<BoolAttr>("ta.enable_program_layouts");
+  bool allowLayouts =
+      !request.semanticOnly && enabled && enabled.getValue() &&
+      (!module->hasAttr("hacc.block_batching_grid") || !grid.empty());
   bool pair = request.factor == 4;
   bool prefixCandidate = pair ? request.axis == -1 && grid.size() == 3
                               : request.factor == 2 && request.axis != 0 && request.axis != 2;
-  if (!request.semanticOnly && prefixCandidate &&
-      module->hasAttr("ta.enable_program_layouts") &&
-      (grid.empty() || (grid[0] % 128 == 0 && grid[1] == 2 && grid[2] == 1)) &&
+  if (allowLayouts && prefixCandidate &&
       llvm::hasSingleElement(module.getOps<triton::FuncOp>())) {
     auto f = *module.getOps<triton::FuncOp>().begin();
-    if (prefix_tiles::tryBatch(f, pair, report)) {
+    if (prefix_tiles::tryBatch(f, pair, grid, report)) {
       report.selectedAxis = pair ? 0 : 1;
       report.laneWidth = request.factor;
       report.status = "REWRITTEN";
@@ -935,14 +938,14 @@ rewriteImpl(ModuleOp module, BatchRequest request,
     // Distinguish this from multiple public entry points: Liger llama4_rope,
     // cross_entropy and grpo_loss each have one entry but can have this CFG.
     // Preserve the original refusal except for full, guarded reduction tiles.
-    // A fixed-factor request has no static grid. In that case use the
-    // constant bound only under the same exact-grid launch guard.
-    bool fixed = grid.empty() && module->hasAttr("ta.enable_program_layouts");
-    fullTiles = !request.semanticOnly && request.factor == 64 &&
-                (request.axis == -1 || (fixed && request.axis == 0)) &&
-                foldFullProgramGuard(f, request.factor, fixed, fullExtent);
-    if (f.getBody().getBlocks().size() != 1)
+    fullTiles = allowLayouts && (request.factor == 2 || request.factor == 64) &&
+                (request.axis == -1 || (grid.empty() && request.axis == 0)) &&
+                foldFullProgramGuard(f, request.factor, grid, fullExtent);
+    if (f.getBody().getBlocks().size() != 1) {
+      if (fullExtent)
+        report.computationJSON = R"({"grid_dependent":true})";
       return reject("MULTI_BLOCK_ENTRY_BODY");
+    }
     function = f;
   }
   if (!function || function.getFunctionType().getNumResults())
@@ -1095,8 +1098,6 @@ rewriteImpl(ModuleOp module, BatchRequest request,
       return reject(analyzer.reason);
     }
   }
-  if (fullTiles && report.operations["tt.reduce"] < 4)
-    return reject("MULTI_BLOCK_ENTRY_BODY");
   if (request.cv && !report.operations.count("tt.dot"))
     return reject("CV_DOT_REQUIRED");
   // The runtime guard proves every original axis. Prefer the first used axis
@@ -2311,10 +2312,9 @@ rewriteImpl(ModuleOp module, BatchRequest request,
       auto guard = llvm::json::parse(report.guardJSON);
       if (!guard || !guard->getAsObject())
         return failure();
-      int64_t extent = fullExtent;
-      (*guard->getAsObject())["full_grid_x"] = extent;
+      (*guard->getAsObject())["full_grid_x"] = fullExtent;
       module->setAttr("ta.batch_tiles",
-                      rewriter.getI32IntegerAttr(extent / request.factor));
+                      rewriter.getI32IntegerAttr(fullExtent / request.factor));
       report.guardJSON = llvm::formatv("{0}", *guard).str();
     }
     return report;

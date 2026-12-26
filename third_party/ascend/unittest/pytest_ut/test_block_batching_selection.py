@@ -319,7 +319,7 @@ for _ in range(20):
         for lanes, axis in ((64, 0), (32, 1)):
             self.assertEqual(cost(lanes, axis, True), cost(lanes, axis, False))
 
-    def _select_vv(self, arch, grid, axis=-1, refusal=None):
+    def _select_vv(self, arch, grid, axis=-1, refusal=None, grid_dependent=False):
         from triton.backends.ascend import block_auto, block_batching_report, block_batching_worker, compiler
 
         attempted = []
@@ -327,7 +327,8 @@ for _ in range(20):
         def make_ttir(module, metadata, options):
             attempted.append(options.block_batching_factor)
             if refusal and options.block_batching_factor in (2, 4):
-                return block_batching_worker.BatchDecline(refusal, "ttir")
+                analysis = dict(computation=dict(grid_dependent=grid_dependent))
+                return block_batching_worker.BatchDecline(refusal, "ttir", analysis=analysis)
             metadata["block_batching"] = {"selected_axis": -1 if options.block_batching_factor == 1 else 0}
 
         def score(module, request):
@@ -359,7 +360,8 @@ for _ in range(20):
     def test_full_tile_probe_requires_eligible_grid_and_multiblock_decline(self):
         decline = "MULTI_BLOCK_ENTRY_BODY"
         full = [64 * 48, 1, 1]
-        self.assertEqual(self._select_vv("Ascend950", full, refusal=decline), (64, [1, 2, 4, 64]))
+        self.assertEqual(self._select_vv("Ascend950", full, refusal=decline, grid_dependent=True), (64, [1, 2, 4, 64]))
+        self.assertEqual(self._select_vv("Ascend950", full, refusal=decline), (1, [1, 2, 4]))
         self.assertEqual(self._select_vv("Ascend950", full), (4, [1, 2, 4]))
         for arch, grid, axis, reason in [
             ("Ascend950", [64 * 47, 1, 1], -1, decline),
@@ -370,7 +372,7 @@ for _ in range(20):
             ("Ascend950", full, -1, "UNSUPPORTED_BATCH_OP"),
         ]:
             with self.subTest(arch=arch, grid=grid, axis=axis, reason=reason):
-                self.assertEqual(self._select_vv(arch, grid, axis, reason), (1, [1, 2, 4]))
+                self.assertEqual(self._select_vv(arch, grid, axis, reason, reason == decline), (1, [1, 2, 4]))
 
     def test_missing_baseline_cost_forces_f1(self):
         request = dict(
@@ -754,6 +756,7 @@ class TestRankedRecovery(unittest.TestCase):
             stack.enter_context(patch.object(worker.CandidateCompiler, "compile", side_effect=compile_candidate))
             stack.enter_context(patch.object(batching, "BatchKernel", return_value=SimpleNamespace()))
             result = dispatch.compile_auto_bundle(backend, source, options, compile_f1, env_vars=env)
+        self.bundle = result
         return result.block_auto_selection, events
 
     def test_only_winner_and_f1_enter_backend(self):
@@ -810,6 +813,15 @@ class TestRankedRecovery(unittest.TestCase):
         result, events = self.run_selection(selected=1)
         self.assertEqual(events, ["ttir", "f1"])
         self.assertEqual(result["selected_factor"], 1)
+
+    def test_only_grid_dependent_declines_get_a_grid_cache_key(self):
+        for dependent in (False, True):
+            report = selection_report(1)
+            report["plan"]["declines"] = [dict(reason="MULTI_BLOCK_ENTRY_BODY", factor=2, axis=-1, stage="ttir",
+                                                analysis=dict(computation=dict(grid_dependent=dependent)))]
+            saved = Mock(load=lambda: report)
+            self.run_selection(saved=saved)
+            self.assertEqual(getattr(self.bundle, "block_auto_cache_grid", None), (256, 1, 1) if dependent else None)
 
     def test_prefix_rejection_retries_only_a_ranked_alternative(self):
         for feasible in (True, False):

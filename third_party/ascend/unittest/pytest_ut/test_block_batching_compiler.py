@@ -365,6 +365,7 @@ def test_prefix_widens_independent_domains_not_a_fixed_formula(tmp_path, factor,
     ('arith.addi %73, %110', 'arith.addi %78, %110'),
     ('2048 : i32, 2 : i32', '2047 : i32, 2 : i32'),
     ('ta.enable_program_layouts = true, ', ''),
+    ('ta.enable_program_layouts = true', 'ta.enable_program_layouts = false'),
 ])
 def test_prefix_rejection_is_transactional(tmp_path, old, new):
     text = _prefix_module()
@@ -374,6 +375,27 @@ def test_prefix_rejection_is_transactional(tmp_path, old, new):
     report = ascend.passes.ttir.rewrite_block_batching(module, 4, -1)
     assert report['compile_status'] == 'REJECTED'
     assert str(module) == initial
+
+
+def test_fixed_factor_does_not_authorize_joint_axes(tmp_path):
+    from triton.backends.ascend import block_auto, block_batching, compiler
+
+    text = _prefix_module()
+    text = text[:text.index('module attributes {')] + 'module attributes {' + text[text.index('hacc.target ='):]
+    grid = (2048, 2, 1)
+    fixed = dict(block_batching_grid=grid, block_batching_factor=4, block_batching_axis=-1, block_auto_contract=None,
+                 block_batching_layout='auto', block_batching_implementation=block_batching.IMPLEMENTATION_VERSION,
+                 target_arch='Ascend950PR_9579', compile_mode='simd_simt_template', debug=False,
+                 enable_hivm_batch_matmul=None, enable_graph_optimize=False)
+    auto = block_auto._candidate_options(fixed, dict(grid=grid), -1, 4)
+    assert auto['block_auto_contract'] != fixed['block_auto_contract']
+    for options in (fixed, auto, dict(auto, compile_mode='simd')):
+        meta = {}
+        result = compiler.make_ttir(parse(tmp_path, text), meta, SimpleNamespace(**options))
+        if options is auto:
+            assert meta['block_batching']['vv_lowering'] == 'prefix_tiles_v1'
+        else:
+            assert result.reason == 'MULTI_BLOCK_ENTRY_BODY'
 
 
 def _guarded_tile(width=8, reductions=6):
@@ -420,6 +442,8 @@ def _full_tile_refusals():
     head, chain = text.split('    %r0 =')
     one_axis = chain.replace('axis = 0', 'axis = 1').replace('1x8xf32', '8x1xf32')
     exit_store = text.replace('^exit:', '^exit:\n    tt.store %y, %zero : !tt.ptr<f32>')
+    yield pytest.param(text.replace('ta.enable_program_layouts = true, ', ''), id='not-enabled')
+    yield pytest.param(text.replace('true', 'false'), id='disabled')
     yield pytest.param(text.replace('3584', '3583'), id='partial-group')
     yield pytest.param(text.replace('[3584, 1, 1]', '[3584, 2, 1]'), id='grid-y')
     yield pytest.param(text.replace('constant 3584', 'constant 3583'), id='wrong-bound')
@@ -447,8 +471,21 @@ def test_full_tile_rejection_preserves_ir(tmp_path, source):
     _assert_tile_refused(tmp_path, source)
 
 
+@pytest.mark.parametrize('text', [
+    _guarded_tile().replace('[3584, 1, 1]', '[3583, 1, 1]'),
+    _prefix_module().replace('2048 : i32, 2 : i32', '2047 : i32, 2 : i32'),
+])
+def test_only_proven_sources_request_grid_reselection(tmp_path, text):
+    for source, expected in ((text, True), (text.replace('cmpi sge', 'cmpi sgt'), False)):
+        mod = parse(tmp_path, source)
+        before = str(mod)
+        report = ascend.passes.ttir.rewrite_block_batching(mod, 2, -1)
+        assert report['reason'] == 'MULTI_BLOCK_ENTRY_BODY' and str(mod) == before
+        assert json.loads(report['computation_json'] or '{}').get('grid_dependent', False) is expected
+
+
 def test_manual_full_tile_uses_exact_runtime_bound(tmp_path):
-    text = _guarded_tile().replace('hacc.block_batching_grid = [3584, 1, 1]', 'ta.enable_program_layouts = true')
+    text = _guarded_tile().replace(', hacc.block_batching_grid = [3584, 1, 1]', '')
     module, report = rewrite(tmp_path, text, 64, 0)
     assert module.verify() and report['compile_status'] == 'REWRITTEN'
     guard = guard_module.RuntimeGuard(json.loads(report['guard_json']), 64)

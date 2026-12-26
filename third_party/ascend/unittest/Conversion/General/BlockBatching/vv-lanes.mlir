@@ -104,7 +104,7 @@ module {
 // DIFFERENT: bufferization.materialize_in_destination
 
 //--- tile.mlir
-module attributes {hacc.block_batching_grid = [3584, 1, 1]} {
+module attributes {ta.enable_program_layouts = true, hacc.block_batching_grid = [3584, 1, 1]} {
   tt.func public @normalize(%x: !tt.ptr<f32>, %y: !tt.ptr<f32>) {
     %pid = tt.get_program_id x : i32
     %n = arith.constant 3584 : i32

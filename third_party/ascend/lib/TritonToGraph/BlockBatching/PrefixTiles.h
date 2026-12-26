@@ -400,7 +400,8 @@ inline LogicalResult widenTiles(triton::FuncOp fn, const PrefixRows &rows,
 }
 
 // The enclosing BatchRewrite already owns a private, disposable module.
-inline bool tryBatch(triton::FuncOp fn, bool pair, BatchRewriteReport &report) {
+inline bool tryBatch(triton::FuncOp fn, bool pair, ArrayRef<int64_t> grid,
+                     BatchRewriteReport &report) {
   if (fn.isExternal() || fn.getFunctionType().getNumResults() ||
       !fn.isPublic() ||
       fn->hasAttr("hacc.block_mapping_owner") || fn->hasAttr("auto_blockify_size") ||
@@ -583,6 +584,11 @@ inline bool tryBatch(triton::FuncOp fn, bool pair, BatchRewriteReport &report) {
         !written.insert(root).second)
       return false;
     record(root, ty.getElementType(), width, true);
+  }
+  // Preserve the source proof for selection on a later, aligned grid.
+  if (!grid.empty() && (grid[0] % 128 || grid[1] != 2 || grid[2] != 1)) {
+    report.computationJSON = R"({"grid_dependent":true})";
+    return false;
   }
   auto plan = llvm::json::Object{
       {"version", 3}, {"plan_kind", "unified"}, {"semantic_contract_version", 4},
