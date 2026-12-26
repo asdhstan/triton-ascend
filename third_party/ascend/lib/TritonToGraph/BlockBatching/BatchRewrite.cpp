@@ -687,43 +687,30 @@ SmallVector<int64_t, 3> staticGridExtents(ModuleOp module) {
   return extents;
 }
 
-// Only remove the source tail when the runtime contract covers exactly
-// the active one-dimensional domain. Keep all ordinary effect checks.
-static bool foldFullProgramGuard(triton::FuncOp f, int64_t factor,
+// Prove the full reduction domain before accepting an F64 mapping.
+static bool foldFullProgramGuard(cf::CondBranchOp branch, arith::CmpIOp cmp,
+                                 const BatchRequest &request,
                                  ArrayRef<int64_t> grid, int64_t &extent) {
-  constexpr int64_t lanes = 64;
-  if (f.getBody().getBlocks().size() != 3)
-    return false;
-  auto &entry = f.getBody().front();
-  auto branch = dyn_cast<cf::CondBranchOp>(entry.getTerminator());
-  if (!branch || branch.getTrueDest() == branch.getFalseDest())
-    return false;
-  auto *exit = branch.getTrueDest(), *body = branch.getFalseDest();
-  auto cmp = branch.getCondition().getDefiningOp<arith::CmpIOp>();
-  APInt bound;
-  if (!exit->hasOneUse() || !body->hasOneUse() || exit->getNumArguments() ||
-      body->getNumArguments() ||
-      !isa<triton::ReturnOp>(exit->getTerminator()) ||
-      !exit->without_terminator().empty() ||
-      !isa<triton::ReturnOp>(body->getTerminator()) || !cmp ||
-      cmp.getPredicate() != arith::CmpIPredicate::sge || !cmp->hasOneUse() ||
-      !matchPattern(cmp.getRhs(), m_ConstantInt(&bound)) ||
-      !bound.isSignedIntN(32) || bound.getSExtValue() < lanes ||
-      bound.getSExtValue() % lanes)
-    return false;
+  auto *entry = branch->getBlock(), *exit = branch.getTrueDest(),
+       *body = branch.getFalseDest();
   auto pid = cmp.getLhs().getDefiningOp<triton::GetProgramIdOp>();
-  if (!pid || static_cast<int>(pid.getAxis()) != 0)
+  APInt bound;
+  if ((request.factor != 2 && request.factor != 64) ||
+      (request.axis != -1 && !(grid.empty() && request.axis == 0)) || !pid ||
+      pid.getAxisAsInt() != 0 || !cmp->hasOneUse() || !exit->hasOneUse() ||
+      !body->hasOneUse() || exit->getNumArguments() ||
+      !matchPattern(cmp.getRhs(), m_ConstantInt(&bound)) ||
+      !bound.isSignedIntN(32) || bound.getSExtValue() < 64 ||
+      bound.getSExtValue() % 64)
     return false;
-  // Restrict the additional layout to straight-line, short FP32 reductions.
-  // Every reduction stays inside its original program; the outer batch
-  // dimension is added by the existing lane rewriter.
-  if (llvm::any_of(entry, [](Operation &op) { return op.getNumRegions(); }) ||
-      llvm::any_of(*body, [](Operation &op) {
-        return op.getNumRegions() && !isa<triton::ReduceOp>(op);
-      }))
-    return false;
+  // Only straight-line, short FP32 reductions may gain a program axis.
   unsigned axes = 0, reductions = 0;
-  for (auto reduce : body->getOps<triton::ReduceOp>()) {
+  for (Operation &op : llvm::concat<Operation>(*entry, *body)) {
+    if (!op.getNumRegions())
+      continue;
+    auto reduce = dyn_cast<triton::ReduceOp>(op);
+    if (!reduce || op.getBlock() != body)
+      return false;
     ++reductions;
     auto type = dyn_cast<RankedTensorType>(reduce.getOperand(0).getType());
     if (!type || !type.hasStaticShape() || type.getRank() != 2 ||
@@ -737,14 +724,14 @@ static bool foldFullProgramGuard(triton::FuncOp f, int64_t factor,
     return false;
   // Probe on F2, but erase the guard only for full F64 groups.
   extent = bound.getSExtValue();
-  if (factor != lanes ||
+  if (request.factor != 64 ||
       (!grid.empty() && grid != ArrayRef<int64_t>{extent, 1, 1}))
     return false;
-  branch.erase();
-  cmp.erase();
-  exit->erase();
-  entry.getOperations().splice(entry.end(), body->getOperations());
-  body->erase();
+  IRRewriter rewriter(branch.getContext());
+  rewriter.eraseOp(branch);
+  rewriter.eraseOp(cmp);
+  rewriter.eraseBlock(exit);
+  rewriter.mergeBlocks(body, entry);
   return true;
 }
 } // namespace
@@ -902,51 +889,52 @@ rewriteImpl(ModuleOp module, BatchRequest request,
   for (Operation &op : *module.getBody())
     if (!isa<triton::FuncOp>(op))
       return reject("UNSUPPORTED_MODULE_OPERATION");
-  // A joint two-axis plan is only legal in automatic mode. A fixed
-  // request can only widen its selected axis, never add a second one.
-  auto grid = staticGridExtents(module);
-  auto enabled = module->getAttrOfType<BoolAttr>("ta.enable_program_layouts");
-  bool allowLayouts =
-      !request.semanticOnly && enabled && enabled.getValue() &&
-      (!module->hasAttr("hacc.block_batching_grid") || !grid.empty());
-  bool pair = request.factor == 4;
-  bool prefixCandidate = pair ? request.axis == -1 && grid.size() == 3
-                              : request.factor == 2 && request.axis != 0 && request.axis != 2;
-  if (allowLayouts && prefixCandidate &&
-      llvm::hasSingleElement(module.getOps<triton::FuncOp>())) {
-    auto f = *module.getOps<triton::FuncOp>().begin();
-    if (prefix_tiles::tryBatch(f, pair, grid, report)) {
-      report.selectedAxis = pair ? 0 : 1;
-      report.laneWidth = request.factor;
-      report.status = "REWRITTEN";
-      report.reason = "";
-      report.vvLowering = "prefix_tiles_v1";
-      report.layoutJSON = serializeBatchLayouts({});
-      Builder b(module.getContext());
-      module->setAttr("hacc.block_mapping_owner", b.getStringAttr("block_batching"));
-      return report;
-    }
-  }
-  bool fullTiles = false;
+  auto extents = staticGridExtents(module);
   int64_t fullExtent = 0;
   triton::FuncOp function;
   for (auto f : module.getOps<triton::FuncOp>()) {
     diagnosticOp = f.getOperation();
     if (function || !f.isPublic())
       return reject("EXPECTED_SINGLE_PUBLIC_ENTRY");
-    // Early returns lower to cf.cond_br and create multiple body blocks.
-    // Distinguish this from multiple public entry points: Liger llama4_rope,
-    // cross_entropy and grpo_loss each have one entry but can have this CFG.
-    // Preserve the original refusal except for full, guarded reduction tiles.
-    fullTiles = allowLayouts && (request.factor == 2 || request.factor == 64) &&
-                (request.axis == -1 || (grid.empty() && request.axis == 0)) &&
-                foldFullProgramGuard(f, request.factor, grid, fullExtent);
-    if (f.getBody().getBlocks().size() != 1) {
+    function = f;
+    if (f.getBody().hasOneBlock())
+      continue;
+
+    // Both layouts require a single early return on index >= bound.
+    auto enabled = module->getAttrOfType<BoolAttr>("ta.enable_program_layouts");
+    if (request.semanticOnly || !enabled || !enabled.getValue() ||
+        (module->hasAttr("hacc.block_batching_grid") && extents.empty()) ||
+        f.getBody().getBlocks().size() != 3)
+      return reject("MULTI_BLOCK_ENTRY_BODY");
+    auto branch =
+        dyn_cast<cf::CondBranchOp>(f.getBody().front().getTerminator());
+    if (!branch || !branch.getTrueDest()->without_terminator().empty() ||
+        !isa<triton::ReturnOp>(branch.getTrueDest()->front()))
+      return reject("MULTI_BLOCK_ENTRY_BODY");
+    auto *body = branch.getFalseDest();
+    auto cmp = branch.getCondition().getDefiningOp<arith::CmpIOp>();
+    if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::sge ||
+        body->getNumArguments() ||
+        !isa<triton::ReturnOp>(body->getTerminator()))
+      return reject("MULTI_BLOCK_ENTRY_BODY");
+
+    // Joint-axis grouping is reserved for the automatic F4 probe.
+    bool pair = request.factor == 4;
+    bool prefix =
+        pair ? request.axis == -1 && !extents.empty()
+             : request.factor == 2 && (request.axis == -1 || request.axis == 1);
+    if (prefix && llvm::hasSingleElement(module.getOps<triton::FuncOp>()) &&
+        prefix_tiles::tryBatch(f, body, cmp, pair, extents, report)) {
+      report.layoutJSON = serializeBatchLayouts({});
+      module->setAttr("hacc.block_mapping_owner",
+                      StringAttr::get(module.getContext(), "block_batching"));
+      return report;
+    }
+    if (!foldFullProgramGuard(branch, cmp, request, extents, fullExtent)) {
       if (fullExtent)
         report.computationJSON = R"({"grid_dependent":true})";
       return reject("MULTI_BLOCK_ENTRY_BODY");
     }
-    function = f;
   }
   if (!function || function.getFunctionType().getNumResults())
     return reject("UNSUPPORTED_ENTRY_SIGNATURE");
@@ -1090,7 +1078,7 @@ rewriteImpl(ModuleOp module, BatchRequest request,
   }
   BatchAnalyzer analyzer(function, indexBits, workspace);
   if (!request.cv) {
-    auto aggregation = analyzer.analyzeAggregation(fullTiles);
+    auto aggregation = analyzer.analyzeAggregation(fullExtent != 0);
     if (!aggregation.hasValue()) {
       if (aggregation.status() == decltype(aggregation)::Status::InternalError)
         return module.emitError(aggregation.diagnostic().reason), failure();
@@ -1109,7 +1097,6 @@ rewriteImpl(ModuleOp module, BatchRequest request,
     // A VV axis is useful whenever ceil(G/F) < G, including G < F and
     // partial final groups. CV still requires full groups. Static hints let
     // auto selection skip singleton tiling axes before choosing a row axis.
-    SmallVector<int64_t, 3> extents = staticGridExtents(module);
     for (int i = 0; i < 3; ++i)
       if (axes[i] &&
           (extents.empty() || (request.cv ? (extents[i] >= request.factor &&
@@ -1152,7 +1139,6 @@ rewriteImpl(ModuleOp module, BatchRequest request,
     // can form a complete group with a shorter column axis: that would leave
     // lanes unused in every group. Unknown grids, tails on all available axes
     // and explicitly requested axes retain their established behavior.
-    SmallVector<int64_t, 3> extents = staticGridExtents(module);
     for (int candidate = 0; candidate < 3; ++candidate)
       if (axes[candidate] && (extents.empty() || extents[candidate] > 1) &&
           (extents.empty() || extents[candidate] >= request.factor ||
@@ -1683,7 +1669,7 @@ rewriteImpl(ModuleOp module, BatchRequest request,
   // final original-grid group has newly inactive lanes.
   Value live =
       rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, p64, gVec);
-  if (fullTiles)
+  if (fullExtent)
     live = constant(RankedTensorType::get({lanes}, rewriter.getI1Type()), 1);
   // A nonempty launch guarantees group*F <= G-1 <= INT32_MAX.
   // Keep the lane range affine so normal strided memory lowering can recover
@@ -2308,7 +2294,7 @@ rewriteImpl(ModuleOp module, BatchRequest request,
                                       originalArgCount, request.semanticOnly,
                                       report)))
       return failure();
-    if (fullTiles) {
+    if (fullExtent) {
       auto guard = llvm::json::parse(report.guardJSON);
       if (!guard || !guard->getAsObject())
         return failure();

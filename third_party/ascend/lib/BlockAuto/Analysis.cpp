@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -361,6 +362,7 @@ struct TtirWork {
   double vector = 0, vectorPath = 0, cube = 0, scalar = 0;
   double simt = 0;
   double loads = 0, stores = 0, readBytes = 0, writeBytes = 0;
+  double extraBytes = 0; // Traffic in excess of the mean on the busiest core.
   int64_t maxDotOutputExtent = 0;
   bool boundedLoops = false;
 };
@@ -548,7 +550,7 @@ struct UnsupportedCostOperation : std::runtime_error {
 };
 
 static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
-                         bool cv, double prefixTrips) {
+                         bool cv, double meanTrips, double peakTrips) {
   TtirWork work;
   DenseMap<mlir::Value, double> ready;
   DenseSet<Operation *> pipelinedLoops, pipelinedOps;
@@ -591,11 +593,11 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
       return WalkResult::skip();
     if (name == "tt.call" || name == "tt.dot_scaled" || name == "scf.while")
       throw UnsupportedCostOperation(name);
-    // This schedule has exactly one loop, with a proven period. Counting
-    // max(upper) - min(lower) across different rows grossly overcounts it.
-    double iterations = prefixTrips && isa<scf::ForOp>(op->getParentOp())
-                            ? prefixTrips
-                            : ttirIterations(op, solver, work.boundedLoops);
+    // A proven prefix has one loop. Dispatch and compute follow its busiest
+    // core, but GM traffic is averaged over all rows.
+    bool inPrefix = meanTrips && isa<scf::ForOp>(op->getParentOp());
+    double iterations =
+        inPrefix ? peakTrips : ttirIterations(op, solver, work.boundedLoops);
     auto record = [&](double throughput, double latency) {
       double begin = 0;
       if (pipelinedLoops.contains(op->getParentOp())) {
@@ -654,11 +656,14 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
       // pointer strides are a contiguous full-bandwidth DMA.
       double packet = contiguous * std::max(8u, bits) / 8.0;
       bytes *= std::max(1.0, 32.0 / packet);
+      double traffic = (inPrefix ? meanTrips : iterations) * bytes;
+      if (inPrefix)
+        work.extraBytes += (peakTrips - meanTrips) * bytes;
       if (name == "tt.load") {
-        work.readBytes += iterations * bytes;
+        work.readBytes += traffic;
         work.loads += iterations;
       } else {
-        work.writeBytes += iterations * bytes;
+        work.writeBytes += traffic;
         work.stores += iterations;
       }
       return WalkResult::skip();
@@ -720,7 +725,8 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
       record(throughput, latency);
       return WalkResult::skip();
     }
-    if (prefixTrips && (name == "tensor.empty" || name == "tensor.insert_slice")) {
+    if (meanTrips &&
+        (name == "tensor.empty" || name == "tensor.insert_slice")) {
       // A packed write updates one row in local memory per iteration.
       double copies = name == "tensor.empty" ? 0 : std::ceil(
           double(ttirElements(op->getOperand(0).getType())) / lanes);
@@ -907,56 +913,38 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
           "unsupported automatic selection target");
     Profile profile(cv);
     auto specialized = specializeTtir(module, input);
-    // The aligned prefix length cycles through 1..16. Paired rows share
-    // the odd lengths 1,3,...,15 and the extra iteration is explicit in IR.
-    double trips = prefix ? (factor == 4 ? 8.0 : 8.5) : 0;
-    TtirWork work = ttirWork(*specialized, profile, grid, cv, trips);
-    double activeFraction = 1;
+    // Each core visits one residue modulo gcd(cores, period). Trips rise
+    // monotonically within the period, so the last residue is the busiest.
+    double mean = prefix ? (factor == 4 ? 8.0 : 8.5) : 0, peak = 0;
     if (prefix) {
-      // Charge vector work for the busiest cyclic assignment. Only the
-      // per-core work changes; traffic is still counted at the mean.
-      int period = factor == 1 ? 16 : (factor == 2 ? 128 : 64);
-      double peak = 0;
-      for (int start = 0; start < std::min<int64_t>(cores, period); ++start) {
-        int pos = start, count = 0, sum = 0;
-        do {
-          sum += 1 + (factor == 1 ? pos : (pos / 8) * (factor == 4 ? 2 : 1));
-          ++count;
-          pos = (pos + cores) % period;
-        } while (pos != start);
-        peak = std::max(peak, double(sum) / count);
-      }
-      if (peak > trips) {
-        // The DMA share is per active core. Use the busiest core for
-        // dispatch and computation, but keep the actual mean GM traffic.
-        auto busiest = ttirWork(*specialized, profile, grid, cv, peak);
-        double bytes = busiest.readBytes + busiest.writeBytes;
-        if (bytes > 0)
-          activeFraction = (work.readBytes + work.writeBytes) / bytes;
-        busiest.readBytes = work.readBytes;
-        busiest.writeBytes = work.writeBytes;
-        work = busiest;
-      }
-      output["active_fraction"] = activeFraction;
-      output["prefix_mean_trips"] = trips;
-      output["prefix_peak_trips"] = peak;
+      int64_t period = factor == 1 ? 16 : (factor == 2 ? 128 : 64);
+      int64_t stride = std::gcd(cores, period);
+      for (int64_t i = stride - 1; i < period; i += stride)
+        peak += 1 + (factor == 1 ? i : (i / 8) * (factor == 4 ? 2 : 1));
+      peak /= period / stride;
     }
+    TtirWork work = ttirWork(*specialized, profile, grid, cv, mean, peak);
+    double bytes = work.readBytes + work.writeBytes;
+    double requests = work.loads + work.stores;
+    double activeFraction =
+        work.extraBytes ? bytes / (bytes + work.extraBytes) : 1;
+    if (prefix)
+      update(output, O{{"active_fraction", activeFraction},
+                       {"prefix_mean_trips", mean},
+                       {"prefix_peak_trips", peak}});
     auto live = mlir::triton::cfg::estimatePeakLiveBytes(*specialized);
     // TTIR tensor liveness is a pressure estimate, never an actual UB proof.
     double pressure =
         live.known ? double(live.peakLiveBytes) / (248 * 1024) : 0;
     // Reuse the A5 lowered model's 32-cycle DMA and 8-cycle VF dispatch
     // costs. Do not assume loads, their dependent compute, and stores overlap.
-    double memory =
-        (work.readBytes + work.writeBytes) / profile.localBandwidth +
-        (work.loads + work.stores) * 32;
+    double memory = bytes / profile.localBandwidth + requests * 32;
     double compute =
         std::max(work.vector, work.vectorPath) + work.cube + work.simt + 8;
     double perBlock = memory + compute + work.scalar;
     double waves = std::ceil(double(blocks) / cores);
     double score =
-        std::max(waves * perBlock, blocks * (work.readBytes + work.writeBytes) /
-                                       profile.globalBandwidth);
+        std::max(waves * perBlock, blocks * bytes / profile.globalBandwidth);
     if (!cv) {
       // The VV per-core bandwidth is a share of the chip bandwidth, not a
       // private DMA limit. Charge traffic from actual blocks to this resource:
@@ -965,8 +953,8 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
       double bandwidth =
           std::min(profile.globalBandwidth,
                    std::min(blocks, cores) * activeFraction * profile.localBandwidth);
-      score = blocks * (work.readBytes + work.writeBytes) / bandwidth +
-              waves * (32 * (work.loads + work.stores) + compute + work.scalar);
+      score = blocks * bytes / bandwidth +
+              waves * (32 * requests + compute + work.scalar);
     }
     score *= 1 + std::pow(std::max(0.0, pressure - 0.5), 2);
     update(output, O{{"status", "TTIR_COST_ESTIMATED"},
@@ -983,8 +971,8 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
                      {"simt_work", work.simt},
                      {"loop_trip_upper_bound", work.boundedLoops},
                      {"scalar_work", work.scalar},
-                     {"memory_requests", work.loads + work.stores},
-                     {"bytes_per_program", work.readBytes + work.writeBytes},
+                     {"memory_requests", requests},
+                     {"bytes_per_program", bytes},
                      {"live_bytes_known", live.known},
                      {"estimated_live_bytes", int64_t(live.peakLiveBytes)}});
   } catch (const UnsupportedCostOperation &error) {
